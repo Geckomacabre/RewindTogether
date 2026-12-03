@@ -430,6 +430,12 @@ local function tick()
             CarrySync.reset()
             TillMoney.reset()
             require("propsmooth").reset()
+            require("hostguard").reset()
+            require("remotefx").reset()
+            require("tutorials").reset()
+            require("storeedits").reset()
+            require("achievements").reset()
+            require("savecarry").reset()
         end
     end
 
@@ -478,6 +484,12 @@ local function tick()
     -- and skips its own, so this needs no authority and no agreement with the
     -- other side.
     phase("Bodies.tick") Bodies.tick(now)
+    -- Also purely local: the other players' flashlights and rain stay on
+    -- their own screens (remotefx.lua).
+    phase("RemoteFx.tick") require("remotefx").tick(now)
+    -- A text sign, poster or shelf title edited on one screen, in the store
+    -- for everyone (storeedits.lua).
+    phase("StoreEdits.tick") require("storeedits").tick(now)
     -- Your own choice of how you look to the others (F4), and theirs, here.
     phase("Character.tick") Character.tick(now)
 
@@ -515,6 +527,10 @@ local function tick()
     -- jumps (propsmooth.lua). Guest only. (No local here: the chunk is near
     -- Lua's limit of 200.)
     phase("PropSmooth.tickGuest") require("propsmooth").tickGuest(now)
+    -- A guest's own edit-mode effect follows its own tool (hostguard.lua).
+    phase("HostGuard.tickGuest") require("hostguard").tickGuest(now)
+    -- The host's tutorial popups and quest list, on this screen (tutorials.lua).
+    phase("Tutorials.tickGuest") require("tutorials").tickGuest(now)
 
     if UE.IsServer() then
         phase("World.tickHost") World.tickHost(now)
@@ -537,6 +553,14 @@ local function tick()
         phase("StaffBook.tickHost") StaffBook.tickHost(now)
         phase("Calendar.tickHost") Calendar.tickHost(now)
         phase("Repairs.tickHost") Repairs.tickHost(now)
+        -- The host's edit-mode effect follows the host's tool, whoever
+        -- switched it (hostguard.lua).
+        phase("HostGuard.tickHost") require("hostguard").tickHost(now)
+        -- A popup a guest caused goes to that guest; the quest list to all.
+        phase("Tutorials.tickHost") require("tutorials").tickHost(now)
+        -- What a guest's own action earned, on its Steam account too.
+        phase("Achievements.tick") require("achievements").tick(now)
+        phase("SaveCarry.tick") require("savecarry").tick(now)
     end
 
     if (now - lastSweep) > SWEEP_INTERVAL then
@@ -665,6 +689,10 @@ local function start()
     CarrySync.init(Config)
     TillMoney.init(Config)
     require("propsmooth").init(Config)
+    require("hostguard").init()
+    require("tutorials").init(Config)
+    require("storeedits").init()
+    require("achievements").init()
     World.init()
     SkinSync.init(Config)
     NpcSync.init(Config)

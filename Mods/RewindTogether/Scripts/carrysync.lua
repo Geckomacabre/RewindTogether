@@ -287,6 +287,12 @@ local function restore(item, host, here)
         end
     else
         pcall(function() item:K2_DetachFromActor(1, 1, 1) end)                                     -- KeepWorld
+        -- This game's own Pickup set the raw "Currently in Hand" (it does not
+        -- replicate). Left true on a tape lying loose, this game treats it as
+        -- held: SEEN (3 Dec 2026, 150 ms lag) - a guest's click on a floor tape
+        -- the host never gave it left this copy flagged, and every later click
+        -- on it did nothing. Loose on the host means not in anybody's hand.
+        if UE.TryGet(item, "Currently in Hand") == true then UE.TrySet(item, "Currently in Hand", false) end
         local rm = UE.TryGet(item, "ReplicatedMovement")
         local at, rot = nil, nil
         pcall(function() at = UE.vec(rm.Location) end)
@@ -1402,6 +1408,7 @@ end
 function CarrySync._stats() return stats end
 
 CarrySync._disagrees = disagrees
+CarrySync._restore = restore                -- tests
 CarrySync._onAnswer = onAnswer
 CarrySync._onThrow, CarrySync._customerAhead = onThrow, customerAhead
 CarrySync._offer, CarrySync._aimsAtBox = offer, aimsAtBox

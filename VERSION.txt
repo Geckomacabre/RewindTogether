@@ -1,6 +1,6 @@
 Rewind Together
-Version: 1.9.5
-Built:   2026-11-17
+Version: 1.9.6
+Built:   2026-12-03
 Game:    Retro Rewind (Steam AppID 3552140), tested on Steam build
          26584658 (the Video Game Rental update and its 11 Nov patch)
 Engine:  Unreal Engine 5.4
@@ -17,6 +17,113 @@ type it, press Enter), or the launcher's Play tab.
 You need your own copy of Retro Rewind on Steam. Nothing from the
 game is included here: this is only the mod.
 
+
+CHANGES IN 1.9.6  -  a guest's tools, pickers and tutorials stay on
+                     the guest's screen.
+------------------------------------------------------
+  NOT RELEASED YET. Checked in the game on 3 Dec on a NEW store with
+  the tutorial on: a host and two guests on one PC, direct and through
+  a 150 ms / 25 ms jitter / 2% loss link; then what a new store does
+  not have yet (popcorn, hiring, signs and shelf titles) on a copy of
+  a developed store. Each item says whether it was SEEN in the game
+  or checked in the mod's own checks only.
+
+  * REPORTED (live, 3 Dec, the host with a friend on a new store,
+    tutorial on): the guest's "Materials List" stayed on the host's
+    screen, the "Design Tool" tutorial popped up on the host with no
+    mouse cursor to close it, and a screen effect showed on the host
+    while the guest used the store editor. All three came from the
+    host running the guest's action as player 0:
+      - the guest's design-tool click no longer opens the game's
+        picker on the host's screen; the guest's own game opens it and
+        the pick reaches the host. SEEN: a guest re-coloured a sign
+        from its own "Materials List", the host's sign changed, the
+        host's screen stayed clear.
+      - a tutorial popup a guest's action makes is closed on the host
+        the way its OK closes it (the quest moves on) and shown on that
+        guest's screen. SEEN: the guest placing shelves got "Move Tool"
+        and "Design Tool", the host's screen stayed clear, the quest
+        moved on.
+      - the store's edit-mode effect and design highlight follow each
+        player's own tool. SEEN: a guest's V / B / E never showed on
+        the host, the guest saw its own; the host in design mode stayed
+        there when a guest pressed E.
+    Around every guest action run on the host the mod also puts back
+    any other widget, the cursor, input mode, camera and pause. SEEN:
+    unchanged on the host while guests used the computer, calendar,
+    store-expansion map, staff book and catalogue. A quest started by a
+    guest shows in the host's list (SEEN), and the host's tool is no
+    longer reset when a guest sits down (checks only).
+
+  * Also in 1.9.6, from the 3 Dec audit of everything a guest does
+    through the host:
+      - another player's flashlight and rain/snow are switched off on
+        your screen (SEEN). Whether that was the screen effect at the
+        computer is not shown: with the lamp switched back on for a
+        test, the host's screen looked the same, and nothing on the
+        host changed at any machine;
+      - the host's quest card shows on guests (SEEN), and a tutorial
+        popup a guest caused shows on that guest's screen (SEEN);
+      - the office computer's orders run as the guest (SEEN: a guest's
+        order and search on the host's money), and a FREE bundle (the
+        first days' market) is now answered as ordered, not "did not go
+        through" (found in the game, fixed, SEEN);
+      - a guest's design-tool click on a text sign or a shelf's title
+        opens its editor on the guest's screen, and what the guest
+        types or ticks is in the store for everyone (SEEN: the sign's
+        words and a shelf title hidden, on the host and kept on the
+        guest; the host's screen stayed clear). Found in the game: the
+        guest's own game opened only the colour list, never the text
+        box - fixed, and the list's own close button is shown so the
+        guest can leave the text box (SEEN). A poster frame: the guest
+        gets no film list (the poster has no colour list to close it
+        from) - not changed, the host's screen stays clear. Not checked:
+        a colour picked in the shelf-title editor's own tiles;
+      - the host no longer hears a guest's tool, payment and paper
+        sounds from those actions (checks only);
+      - an achievement a guest's action earns is unlocked on the
+        guest's own Steam account too (SEEN: the computer search,
+        achievement 17, on the guest);
+      - the host's pause menu no longer freezes the guests' store
+        (SEEN, also through the 150 ms link: the guests and the clock
+        kept going; alone, it pauses as before). For a guest who joins
+        while it is open: checks only;
+      - a tape a guest carries when the host saves is no longer back
+        "rented out" after loading (SEEN: 3 tapes in a guest's hands,
+        saved, reloaded - all 3 on the floor where the guest stood,
+        none rented out; again through the 150 ms link);
+      - a refusal reaches the guest once, not twice (SEEN: a room the
+        store cannot pay for, V with a tape in hand, and a second hire
+        in the staff book - "You must be level 20 or higher to hire
+        your second employee." once per click on the guest, never on
+        the host);
+      - the popcorn machine's level is the host's plus each player's
+        scoops (SEEN on a developed store: a guest's scoop and a scoop
+        on the host at the same moment were both kept, 1.00 -> 0.60 on
+        both screens. The host's scoop was the machine's own fill
+        function called for the test; the cup the guest filled was not
+        followed);
+      - while the host's end-of-day summary is up, a guest cannot
+        order, hire or claim a reward (SEEN: "The day is over - wait
+        for the host's new day." at the computer);
+      - up to 4 players: two guests at two machines at once, and a
+        guest at a machine someone else has is told so once (SEEN,
+        also through the 150 ms link).
+
+  * Found in the in-game check and fixed:
+      - a guest at the catalogue put the designer's six sample quest
+        lines ("The Quest's Name 999/999") on the host's quest list
+        (seen; fixed, checks only);
+      - a tutorial popup on a guest read "Design Tool (None)" in the
+        game's rich text (seen; fixed, checks only);
+      - the guest's end-of-day summary showed the designer's "999"
+        and "$9.99" for the video-game rows (seen; fixed, SEEN);
+      - through the 150 ms link, a guest's copy of a floor tape the
+        host had not given it stayed "in hand" and could not be picked
+        up again (seen; fixed, checks only);
+      - a sign a guest edited went back to its old words on that
+        guest for up to 30 s (the host's list of signs came later and
+        older) (seen; fixed, SEEN: the new words held).
 
 CHANGES IN 1.9.5  -  a guest's hands, stack and shelves are the host's;
                      the till's money, clicks and conversations.

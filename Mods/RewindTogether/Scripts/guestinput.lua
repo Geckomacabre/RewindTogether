@@ -118,6 +118,10 @@ local ACTIONS = {
     -- Not a key: the mouse wheel through the stack of tapes in hand
     -- (carrysync.lua). Yaw carries how many turns so far.
     [25] = { label = "scroll the stack (mouse wheel)", special = "scrollStack" },
+    -- Not a key: the popcorn level CHANGED on the guest's screen (concessions.lua,
+    -- since 1.9.6: Yaw = 100 + change x 100). The host adds it to its own
+    -- level, so two players' scoops add up (F19). 17 stays for an older guest.
+    [26] = { label = "the popcorn level changed", special = "concDelta" },
 }
 
 -- Machines whose clicks stay on the guest's screen although they are worked
@@ -158,9 +162,17 @@ local tillBurstUntil = 0      -- host
 --- before another parameter); the host pawn's own Init Cursor and Interface
 --- clears the box the game's way (protected hints included, @14452), and the
 --- host's own look-at puts back whatever the host really looks at.
+---
+--- Only with the hand tool in the host's hand: Init Cursor and Interface ends
+--- in Change Tool(0) (Player_Character @14500), which would take the host's
+--- move or design tool away - and its edit-mode effect - because a guest sat
+--- down somewhere.
 local function clearHostHints()
     local pawn = UE.GetPawn()
-    if UE.alive(pawn) then UE.TryCall(pawn, "Init Cursor and Interface") end
+    if not UE.alive(pawn) then return end
+    local tool = UE.TryGet(pawn, "Current Tool in hand")
+    if tool ~= nil and tool ~= 0 then return end
+    UE.TryCall(pawn, "Init Cursor and Interface")
 end
 
 --------------------------------------------------------------------------
@@ -217,12 +229,17 @@ local function openSkinPicker()
     if not library then return end
     local trace = tool == 2 and "Trace from Camera for Mesh Tool" or "Trace from Camera for Skin Tool"
     local reach = (tonumber(UE.TryGet(pawn, "Skin Tool Trace - Distance")) or 400) + 50
+    -- A sign's, poster's or shelf title's editor: its Init Mesh Flow cannot
+    -- open it on a guest (storeedits.lua), so it is opened after the trace.
+    local StoreEdits = require("storeedits")
+    local before = StoreEdits.beforeTrace()
     if Hud.withStandInFor(library, function()
         local accepted = {}
         pawn[trace](pawn, { X = 1.0, Y = 2.0, Z = 2.0 }, reach, 0, accepted)
         UE.releaseOut(accepted)
     end) then
         Log.debug("skin picker opened for %s", UE.ClassNameOf(target))
+        StoreEdits.afterTrace(before)
     end
 end
 
@@ -234,6 +251,9 @@ local HOOK_COVERS = 0.25     -- s
 local function onPress(code, fromEvent)
     if not UE.IsClient() then return end
     if cfg and cfg.ForwardGuestInteractions == false then return end
+    -- Typing in a sign's or poster's editor (storeedits.lua): the letters
+    -- are text, not E, V or B for the host to replay.
+    if require("storeedits").editing() then return end
     if not fromEvent and hookSent[code] and (os.clock() - hookSent[code]) < HOOK_COVERS then
         hookSent[code] = nil                              -- one polled edge per press
         if code == 1 then openSkinPicker() end
@@ -555,6 +575,7 @@ function GuestInput.tickHost()
     sendDrawer(now)
     sendBill(now)
     Log.guard("machines (host)", require("machines").tickHost, now)
+    require("guesterrors").tick()       -- a refusal by the host's game reaches its guest
 end
 
 --- Host, from main.lua's fast loop: in the seconds after a guest's press at
@@ -643,7 +664,83 @@ local function standInHud(hostHud)
     return w
 end
 
-local function asGuest(pc, fn)
+--[[
+    WHAT THE STAND-IN WAS GIVEN THAT IS NOT A NUMBER (3 Dec 2026, a new
+    store, the tutorial on):
+      * The design tool's picker. A guest's click with the skin or mesh tool
+        runs the object's Init Skin Flow here, and the HUD's Show Skin UI
+        makes the picker (UI_Player_Interface @906-@1356): SpawnObject, then
+        AddToViewport - with no owning player, so on the HOST's screen
+        ("Materials List" there from host 1:47 to the end). Its "In Skin UI"
+        and the picker it keeps stay set. The guest's own picker is the
+        guest's (openSkinPicker), and what it picks reaches the host as
+        action 8 - nothing here needs this one.
+      * A quest's line in the tracker. A quest started inside the replay (a
+        guest's order or shelf that finished the step before) adds its line
+        to the GameMode's HUD (Quest_Base Create UI @295) - the stand-in - so
+        it never showed on the host's. Moved to the host's: Add Quest to UI
+        adds a child to the box, and a child is taken from its old box first.
+        ONLY the lines the window added: the stand-in's box starts with the
+        designer's six sample lines ("The Quest's Name", "small", 999/999 -
+        SEEN in the game, 3 Dec 05:40: a guest's E at the catalogue put all
+        six on the host's tracker, and the host sent them to the guests).
+]]
+--- The stand-in's quest lines before a window (same call - nothing kept).
+function GuestInput._questLines(standIn)
+    local from = UE.valid(standIn) and UE.TryGet(standIn, "Quest_Global-Interface_UI") or nil
+    local box = UE.valid(from) and UE.TryGet(from, "VBOX_Quest") or nil
+    local out = {}
+    if not UE.valid(box) then return out end
+    local n = 0
+    pcall(function() n = box:GetChildrenCount() end)
+    for i = 0, (tonumber(n) or 0) - 1 do
+        local line = nil
+        pcall(function() line = box:GetChildAt(i) end)
+        if UE.valid(line) then out[#out + 1] = line end
+    end
+    return out
+end
+
+function GuestInput._tidyStandIn(standIn, hostHud, before)
+    for _, prop in ipairs({ "Material UI", "Mesh UI" }) do
+        local w = UE.TryGet(standIn, prop)
+        if UE.valid(w) then
+            local shown = false
+            pcall(function() shown = w:IsInViewport() end)
+            if shown then
+                pcall(function() w:RemoveFromParent() end)
+                stats.pickersHidden = (stats.pickersHidden or 0) + 1
+                if stats.pickersHidden == 1 then
+                    Log.info("guest actions: a guest's design-tool picker kept off the host's screen")
+                end
+            end
+        end
+    end
+    UE.TrySet(standIn, "In Skin UI", false)
+    local from = UE.TryGet(standIn, "Quest_Global-Interface_UI")
+    local to = UE.valid(hostHud) and UE.TryGet(hostHud, "Quest_Global-Interface_UI") or nil
+    local box = UE.valid(from) and UE.TryGet(from, "VBOX_Quest") or nil
+    if not (UE.valid(to) and UE.valid(box)) then return end
+    local n, lines = 0, {}
+    pcall(function() n = box:GetChildrenCount() end)
+    for i = 0, (tonumber(n) or 0) - 1 do
+        local line = nil
+        pcall(function() line = box:GetChildAt(i) end)
+        if UE.valid(line) then lines[#lines + 1] = line end
+    end
+    for _, line in ipairs(lines) do
+        local old = false
+        for _, b in ipairs(before or {}) do
+            if UE.sameObject(b, line) then old = true break end
+        end
+        if not old and UE.TryCall(to, "Add Quest to UI", line) then
+            stats.questLines = (stats.questLines or 0) + 1
+            Log.info("guest actions: a quest started by a guest's action is on the host's tracker")
+        end
+    end
+end
+
+local function windowAsGuest(pc, fn)
     local gm = UE.GetGameMode()
     local hostHud, standIn, money0, xp0 = nil, nil, nil, nil
     if UE.valid(gm) then
@@ -655,6 +752,7 @@ local function asGuest(pc, fn)
         money0, xp0 = UE.TryGet(gm, "Money"), UE.TryGet(gm, "Experience")
     end
 
+    local before = UE.valid(standIn) and GuestInput._questLines(standIn) or {}
     local ok, swaps, err = Native.asPlayer(pc, fn)
 
     if UE.valid(standIn) then
@@ -662,6 +760,7 @@ local function asGuest(pc, fn)
         -- which a widget never on screen never plays.
         pcall(function() standIn.Overlay_Money:ClearChildren() end)
         pcall(function() standIn.Overlay_XP:ClearChildren() end)
+        GuestInput._tidyStandIn(standIn, hostHud, before)
     end
     if UE.valid(gm) and UE.valid(hostHud) and UE.valid(standIn) then
         UE.TrySet(gm, "UI Game Interface", hostHud)
@@ -674,6 +773,16 @@ local function asGuest(pc, fn)
         end
     end
     return ok, swaps, err
+end
+
+--- hostguard.lua puts back what the window did to the host's screen that is
+--- not the HUD: a widget it put on the viewport, a tutorial popup, the
+--- store's edit-mode effect, the cursor, the camera, the pause. Around the
+--- WHOLE window, stand-in swap included, so what it does afterwards (a
+--- popup's OK starts the next quest, whose tracker line goes to "UI Game
+--- Interface") meets the host's own HUD again, not the stand-in.
+local function asGuest(pc, fn)
+    return require("hostguard").wrap(pc, function() return windowAsGuest(pc, fn) end)
 end
 
 --- The end-of-day summary is up on the host: Core_Gamemode "End of the day"
@@ -690,6 +799,9 @@ local function dayIsOver()
     local ok, on = pcall(function() return w:IsInViewport() end)
     return ok and on == true
 end
+GuestInput.dayIsOver = dayIsOver
+local DAY_OVER = "The day is over - wait for the host's new day."
+GuestInput.DAY_OVER = DAY_OVER
 
 --------------------------------------------------------------------------
 -- The till (MembershipMachine_C)
@@ -900,9 +1012,23 @@ local screenSkipped = 0
 ]]
 local TILL_BUTTON = "Membership_Button-Trigger_C"
 
+--[[
+    THINGS THAT ONLY OPEN A SCREEN TO READ. The note on the counter
+    (Letter-Paper_C, placed in the level, so each game has its own): any
+    click on it is its Pickup -> Interaction -> "Spawn the UI Letter" (bp
+    full-20261203 Letter-Paper @499, @1406), a widget made with no owner and
+    added to the viewport - on the host, the HOST's screen - while "Toggle
+    Mapping" (@580-@898) gives the mouse and the input mode to player 0, the
+    guest's controller there. The host was left with a letter it could not
+    close, the guest with nothing. It changes nothing in the store, so like a
+    screen machine the guest's own game opens it, on the guest's screen.
+]]
+local READ_ONLY = { ["Letter-Paper_C"] = true }
+
 local function screenMachine(o)
     if not UE.alive(o) then return false end
     local cls = UE.ClassNameOf(o) or ""
+    if READ_ONLY[cls] then return true end
     if cls == TILL_BUTTON then
         local m = tillMachine()
         return m ~= nil and UE.TryGet(m, "Player In Checkout Mode") == true
@@ -1094,8 +1220,21 @@ local function replay(pc, code, loc, rot)
     if action.special == "machine" or action.special == "release" or action.special == "drag" then
         return require("machines").onGuest(pc, pawn, action.special, loc, rot)
     end
-    if action.special == "concFill" or action.special == "concGive" then
+    if action.special == "concFill" or action.special == "concGive" or action.special == "concDelta" then
         return require("concessions").onGuest(pc, pawn, action.special, loc, rot)
+    end
+    -- The store's purchases and staff while the host's end-of-day summary
+    -- is up: the host, in the void between days, cannot order, hire or claim
+    -- then, so a guest cannot either (3 Dec 2026 audit, F22). Answered on the
+    -- module's own result channel, so the guest's waiting state clears and it
+    -- hears it once. A repair the guest's desk already finished, the stack's
+    -- wheel and getting up stay answered at any time.
+    local AFTER_HOURS = { sidewalkAd = "uimres", expansionRoom = "uimres", catalogueOrder = "uimres",
+                          staffBook = "stfres", calendarClaim = "calres" }
+    if AFTER_HOURS[action.special] and dayIsOver() then
+        Chan.sendTo(pc, AFTER_HOURS[action.special], { ok = "0", t = DAY_OVER })
+        stats.afterHours = (stats.afterHours or 0) + 1
+        return
     end
     if action.special == "sidewalkAd" or action.special == "expansionRoom" or action.special == "catalogueOrder" then
         return require("uimachines").onGuest(pc, pawn, action.special, loc, rot)
@@ -1129,6 +1268,22 @@ local function replay(pc, code, loc, rot)
         return
     end
     if action.special == "rotateGhost" then return rotateGhost(pawn, UE.rot(rot)) end
+
+    -- A click with the mesh or skin tool only opens a picker (the pawn's
+    -- trace -> the object's Init Mesh/Skin Flow -> Show Skin UI): the guest's
+    -- own game opens it on the guest's screen (openSkinPicker), and what the
+    -- guest picks comes as action 8. Replayed, the host's game made one too,
+    -- on the host's screen (3 Dec 2026: the "Materials List" from host 1:47
+    -- to the end). hostguard.lua would take it off again; not making it is
+    -- better.
+    local inHand = UE.TryGet(pawn, "Current Tool in hand")
+    if code == 1 and (inHand == 2 or inHand == 3) then
+        stats.designClicks = (stats.designClicks or 0) + 1
+        if stats.designClicks == 1 then
+            Log.info("guest actions: a click with the design tool opens the picker on the guest's screen only")
+        end
+        return
+    end
 
     loc, rot = UE.vec(loc), UE.rot(rot)
     if not (loc and rot) then return end
@@ -1179,6 +1334,9 @@ local function replay(pc, code, loc, rot)
         pcall(function() pawn["Trace from Camera Stop looking At"](pawn, true, true) end)
     end)
     if code == 1 or code == 2 then noteClick(code, skipped and ("screen " .. skipped) or lookedAt) end
+    -- The flyers' tutorial popup comes after its Delays (Quest_AccessFlyers
+    -- @1126), outside this window: tutorials.lua sends it to this guest.
+    if lookedAt == "Flyers-Stack_C" then require("tutorials").noteCause(pc, "flyers") end
     if held then
         noteHandClick({ at = os.clock(), label = action.label, held = held, look = lookedAt, comp = lookedComp,
                         heldAfter = shortName(UE.TryGet(pawn, "Object Hold")),
@@ -2107,6 +2265,7 @@ function GuestInput.tickGuest()
         tillWasOn = false
         return
     end
+    require("guesterrors").tick()       -- this game's own refusals, not shown twice
     local m = tillMachine()
     local on = m ~= nil and UE.TryGet(m, "Player In Checkout Mode") == true
     if tillWasOn and not on then
@@ -2153,9 +2312,11 @@ function GuestInput.stats() return stats end
 
 -- For machines.lua: the till's ways of running something as a guest.
 GuestInput.asGuest, GuestInput.settleGlide, GuestInput.clearHostHints = asGuest, settleGlide, clearHostHints
+GuestInput._replay = replay          -- tests
 
 -- For the dev bridge only: a press exactly as the key poll makes it.
 GuestInput._onPress = onPress
+GuestInput._openSkinPicker, GuestInput._hud = openSkinPicker, Hud   -- tests
 GuestInput._hookEvents = hookEvents
 GuestInput._forgetPresses = function() fired, hookSent = {}, {} end
 GuestInput._tillBurst = function() tillBurstUntil = os.clock() + TILL_BURST end
@@ -2181,8 +2342,15 @@ end
 
 function GuestInput.init(config)
     cfg = config
+    require("guesterrors").init()
     Chan.onAction(function(pc, code, loc, rot, seq)
-        Log.guard("guest action", replay, pc, code, loc, rot)
+        -- Every guest action inside the host guard as a whole: the paths
+        -- that run the host's handlers with no window of their own (the
+        -- office computer, the calendar, a skin choice) are looked at too,
+        -- and the windows inside it are covered once, by this one.
+        Log.guard("guest action", function()
+            return require("hostguard").wrap(pc, function() return replay(pc, code, loc, rot) end)
+        end)
         -- What the guest now has in hand and stacked, as the answer to that
         -- press (carrysync.lua: the guest's game is put right at once).
         if seq and (code == 1 or code == 2 or code == 25) then

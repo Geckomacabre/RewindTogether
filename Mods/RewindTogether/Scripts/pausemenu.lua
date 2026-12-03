@@ -63,6 +63,35 @@ local ours = {}        -- our buttons' addresses -> the menu they are in
 local guestMenu = nil  -- the menu this module opened on a guest
 local stats = { menus = 0, buttons = 0, pressed = 0, guestOpened = 0 }
 
+local OP_UNPAUSE = "keeping the store running for guests while the host's pause menu is open"
+-- A widget, rarely open: by its path, or findAll would give up on it (ue.lua classFor).
+UE.knowClass("UI_ESC-Menu_C", ESC_CLASS, false)
+local unpausedOnce = false
+local RECHECK = 1.0        -- s: a guest who joins while the host's menu is already open
+local nextCheck = 0
+
+--- A guest is connected (a controller here that is not this game's own).
+local function guestsHere()
+    for _, pc in ipairs(UE.GetAllPlayerControllers() or {}) do
+        if UE.alive(pc) and not UE.IsLocalController(pc) then return true end
+    end
+    return false
+end
+
+local function unpause()
+    local gs, world = UE.GetGameplayStatics(), UE.GetWorld()
+    if not (UE.valid(gs) and UE.valid(world)) then return end
+    local paused = false
+    pcall(function() paused = gs:IsGamePaused(world) end)
+    if paused ~= true then return end
+    pcall(function() gs:SetGamePaused(world, false) end)
+    stats.unpaused = (stats.unpaused or 0) + 1
+    if not unpausedOnce then
+        unpausedOnce = true
+        Log.info("pause menu: the store keeps running while it is open - guests are playing")
+    end
+end
+
 local function addressOf(o)
     local a = nil
     pcall(function() a = o:GetAddress() end)
@@ -269,17 +298,47 @@ end
 -- Tick
 --------------------------------------------------------------------------
 
+--- Host: one of the game's pause menus is up on this screen.
+local function hostMenuOpen()
+    for _, m in ipairs(UE.findAll("UI_ESC-Menu_C") or {}) do
+        if inViewport(m) then return true end
+    end
+    return false
+end
+
 function PauseMenu.tick(now)
-    if not enabled() then built, clicked = {}, {} return end
+    -- The hooks only queue; they are made even with the button switched off,
+    -- because the unpause below is not the button's business (F16: turning
+    -- the button off must not bring the guests' freeze back).
     hookAll(now)
     if #built > 0 then
         local batch = built
         built = {}
-        for _, menu in ipairs(batch) do
-            stats.menus = stats.menus + 1
-            Safety.guard(OP_BUTTON, addButton, menu)
+        if enabled() then
+            for _, menu in ipairs(batch) do
+                stats.menus = stats.menus + 1
+                Safety.guard(OP_BUTTON, addButton, menu)
+            end
         end
+        -- The host's own pause menu pauses the WORLD (UI_ESC-Menu @2305
+        -- SetGamePaused(true)), and on a listen server the world's pause is
+        -- every player's: the guests' store froze - customers, clock, their
+        -- own hands - for as long as the host's menu was open. With anyone
+        -- connected the store keeps running; the menu stays up and works
+        -- (its Resume only unpauses, @327, @482; Options does not pause
+        -- again - those are the class's only SetGamePaused calls).
+        if UE.IsServer() and guestsHere() then
+            Safety.guard(OP_UNPAUSE, unpause)
+        end
+    elseif UE.IsServer() and now >= nextCheck then
+        -- A guest who joins while the host's menu is already open: that
+        -- Construct came and went with nobody to keep running for. Only
+        -- while a pause menu is on screen - a failed save's pause (UI_Saving
+        -- "Save Failed" @153) waits for its OK as in the game.
+        nextCheck = now + RECHECK
+        if guestsHere() and hostMenuOpen() then Safety.guard(OP_UNPAUSE, unpause) end
     end
+    if not enabled() then clicked = {} return end
     if #clicked > 0 then
         local batch = clicked
         clicked = {}
@@ -308,6 +367,7 @@ end
 
 function PauseMenu.reset()
     built, clicked, ours, guestMenu = {}, {}, {}, nil
+    nextCheck = 0
 end
 
 function PauseMenu.init(config)

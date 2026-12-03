@@ -52,6 +52,11 @@ local STATS = {
     "UI_Statistic_MovieReturn", "UI_Statistic_ClientReserved", "UI_Statistic_ClientRequestMovie",
     "UI_Statistic_ClientConcession", "UI_Statistic_ClientRequest-Acoomplished",
     "UI_Statistic_MovieRent_PopularGenre",
+    -- The Video Game Rental update's rows (seen in the game, 3 Dec 2026: left
+    -- out, a guest's summary showed the designer's "999" and "$9.99"). At the
+    -- end: positions are what travel, so an older peer still lines up.
+    "UI_Statistic_GameRent", "UI_Statistic_GameReturn", "UI_Statistic_GameSold_Income",
+    "UI_Statistic_MovieRent_PopularGenre_1",
 }
 -- Plain text blocks, by the field that carries them.
 local TEXTS = { d = "txt_Date", ln = "txt_LevelName", lx = "txt_Level_Player-XP", lq = "txt_Level_XpNeed" }

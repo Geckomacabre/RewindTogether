@@ -55,8 +55,10 @@ local Chan = require("rpcchan")
 
 local Conc = {}
 
-local ACTION_FILL = 17
-local ACTION_GIVE = 18
+local ACTION_FILL  = 17      -- an older guest's absolute level (before 1.9.6)
+local ACTION_GIVE  = 18
+local ACTION_DELTA = 26      -- the change since its last report: Yaw = 100 + change x 100
+local SETTLE       = 1.0     -- s: a guest with no change of its own this long takes the host's level
 
 local POPCORN = "PopcornMachine_C"
 local LEVEL   = "Popcorn Fullness Normalize"
@@ -308,7 +310,23 @@ function Conc.onGuest(pc, pawn, what, loc, rot)
     local r = UE.rot(rot)
     if not r then return end
     local yaw = r.Yaw % 360.0
-    if what == "concFill" then
+    if what == "concDelta" then
+        -- F19 (3 Dec 2026 audit): the host owns the level. A guest's report is
+        -- what ITS pours and scoops changed since its last one, added to the
+        -- host's level as it is now - the host's own scoops, and another
+        -- guest's, are kept, not overwritten by the last report. Each action
+        -- is acted on once (rpcchan.lua numbers them), so a change is never
+        -- added twice.
+        local m = machineNear(POPCORN, UE.vec(loc))
+        local cur = m and levelOf(m) or nil
+        if cur then
+            local want = math.max(0.0, math.min(1.0, cur + (yaw / 100.0 - 1.0)))
+            if setLevel(m, want) then stats.levelsTaken = stats.levelsTaken + 1 end
+            hostNext = 0             -- everyone hears the new level on the next tick
+        end
+    elseif what == "concFill" then
+        -- An older guest (before 1.9.6) sends its absolute level: last
+        -- writer wins, as it always did with that version.
         local m = machineNear(POPCORN, UE.vec(loc))
         if m and setLevel(m, math.max(0.0, math.min(1.0, yaw / 100.0))) then
             stats.levelsTaken = stats.levelsTaken + 1
@@ -327,7 +345,9 @@ end
 --------------------------------------------------------------------------
 
 local reportNext, handsNext, heldNext = 0, 0, 0
-local working = nil           -- { at, obj, p, sent } the machine this guest works, while it does
+local working = nil           -- { at, obj, popcorn, sent, changedAt } the machine this guest works, while it does
+                              -- (sent: the level last reconciled with the host - reported, or taken from it)
+local guestNow = 0            -- the guest's clock, as tickGuest last saw it
 local hidden = {}             -- full names of the host's products hidden here
 local described = {}          -- player id -> { kind, fill, flavour } the host says they hold
 
@@ -346,8 +366,22 @@ local function onConc(fields)
         if name and v then
             for _, m in ipairs(UE.findAll(POPCORN) or {}) do
                 if UE.alive(m) and nameOf(m) == name then
-                    -- The one this guest is working: its own level is the news.
-                    if not (mine and distance(mine.at, placeOf(m)) < 1.0) then setLevel(m, v) end
+                    if not (mine and distance(mine.at, placeOf(m)) < 1.0) then
+                        setLevel(m, v)
+                    elseif working and working.popcorn and working.sent then
+                        -- The one this guest is working: the host's level is
+                        -- the truth (F19). Taken once the guest has made no
+                        -- change of its own for SETTLE and has nothing unsent -
+                        -- mid-pour the guest's screen stays as it is, and the
+                        -- next quiet moment heals a lost change, the host's
+                        -- clamp, or another player's scoop.
+                        local here = levelOf(m)
+                        if here and math.abs(here - working.sent) <= 0.004
+                                and (guestNow - (working.changedAt or 0)) >= SETTLE then
+                            setLevel(m, v)
+                            working.sent = levelOf(m) or v
+                        end
+                    end
                 end
             end
         end
@@ -407,9 +441,13 @@ local function showHeld()
     end
 end
 
+--- The change since the level last agreed with the host goes to the host
+--- (F19): not the level itself, so the host's own scoops are kept.
 local function report(at, v)
-    if Chan.sendAction(ACTION_FILL, at, { Pitch = 0.0, Yaw = v * 100.0, Roll = 0.0 }) > 0 then
+    local d = v - (working.sent or v)
+    if Chan.sendAction(ACTION_DELTA, at, { Pitch = 0.0, Yaw = 100.0 + d * 100.0, Roll = 0.0 }) > 0 then
         working.sent = v
+        working.changedAt = guestNow
     end
 end
 
@@ -459,6 +497,7 @@ end
 
 function Conc.tickGuest(now)
     if not UE.IsClient() then return end
+    guestNow = now
     if now >= handsNext then
         handsNext = now + HANDS_EVERY
         checkHands()
@@ -470,19 +509,23 @@ function Conc.tickGuest(now)
     local mine = myMachine()
     if mine then
         if not (working and distance(working.at, mine.at) < 1.0) then
-            working = { at = mine.at, obj = mine.obj, popcorn = mine.name == POPCORN, sent = nil }
+            -- What the guest's copy shows on sitting down is the host's level
+            -- (onConc kept it): the changes are counted from there.
+            working = { at = mine.at, obj = mine.obj, popcorn = mine.name == POPCORN,
+                        sent = UE.alive(mine.obj) and levelOf(mine.obj) or nil, changedAt = now }
             hideHostProducts(mine.at, true)
         end
         if working.popcorn and now >= reportNext then
             reportNext = now + REPORT_EVERY
             local v = UE.alive(mine.obj) and levelOf(mine.obj) or nil
-            if v and (working.sent == nil or math.abs(v - working.sent) > 0.004) then report(mine.at, v) end
+            if v and working.sent == nil then working.sent = v          -- the level only now readable
+            elseif v and math.abs(v - working.sent) > 0.004 then report(mine.at, v) end
         end
     elseif working then
         -- Up from the machine: the level as it was left, then the host's products back.
         if working.popcorn then
             local v = UE.alive(working.obj) and levelOf(working.obj) or nil
-            if v and (working.sent == nil or math.abs(v - working.sent) > 0.004) then report(working.at, v) end
+            if v and working.sent and math.abs(v - working.sent) > 0.004 then report(working.at, v) end
         end
         hideHostProducts(working.at, false)
         working = nil
@@ -500,6 +543,7 @@ end
 function Conc.reset()
     hostNext, lastSig, lastAt, givenAt = 0, nil, 0, {}
     reportNext, handsNext, heldNext, working, hidden, described = 0, 0, 0, nil, {}, {}
+    guestNow = 0
 end
 
 function Conc.init()
@@ -509,5 +553,6 @@ end
 -- For the tests.
 Conc._stats = function() return stats end
 Conc._products = PRODUCTS
+Conc._onConc = onConc
 
 return Conc

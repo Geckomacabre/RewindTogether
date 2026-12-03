@@ -618,6 +618,30 @@ function tickTitles(now)
     if unfinished == 0 then titlesDirtySince = nil end
 end
 
+--- A sign's words, a poster's film or a card's visibility just edited or
+--- applied on this guest (storeedits.lua): what it shows now is what is
+--- wanted at its place. The host lists signs again only with its next full
+--- list (every 30 s) - SEEN in the game (3 Dec): a guest's own sign edit,
+--- on the host at once, was put back to the old words on the guest by the
+--- check above until that list came. Newest wins at a place (tickTitles).
+function SkinSync.expect(cls, actor)
+    local d = DRESS[cls]
+    if not (d and want[cls] and UE.alive(actor)) then return false end
+    local val = d.state(actor)
+    local loc, rot = nil, nil
+    pcall(function()
+        loc = UE.vec(actor:K2_GetActorLocation())
+        rot = UE.rot(actor:K2_GetActorRotation())
+    end)
+    if not (val and loc) then return false end
+    local yaw = math.floor(((rot and rot.Yaw or 0) % 360) + 0.5)
+    want[cls][("%.0f;%.0f;%.0f;%d"):format(loc.X, loc.Y, loc.Z, yaw)] = {
+        x = loc.X, y = loc.Y, z = loc.Z, yaw = yaw, val = val, since = os.clock() }
+    local path = pathOf(actor)
+    if path then done[path] = val end
+    return true
+end
+
 --------------------------------------------------------------------------
 
 function SkinSync.stats() return stats end

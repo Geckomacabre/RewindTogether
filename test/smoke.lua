@@ -3668,6 +3668,16 @@ g1.Genre, g1["Empty Shelf"] = 0, true
 SkinSync.tickGuest(6040)
 check("one the guest's own shelf changed back is given the host's values again",
       #g1.calls == 2 and g1.calls[2] == "update 5 0 false", table.concat(g1.calls, ", "))
+-- SEEN in the game (3 Dec): a sign edited on a guest (storeedits.lua) was put
+-- back to the host's old words by this check, until the host's next full
+-- list 30 s later. The edit now tells skinsync what is wanted there.
+gSign["User Text"] = FText("BEV OPEN")
+check("an edit made or applied on the guest is kept as what that sign should say",
+      SkinSync.expect("TextSign_C", gSign) == true)
+SkinSync.tickGuest(6100)
+check("...so the next check does not put the old words back",
+      gSign["User Text"]:ToString() == "BEV OPEN" and gSign.updates == 1,
+      gSign["User Text"]:ToString() .. (" (%d update(s))"):format(gSign.updates))
 
 H.theWorld.NetDriver.ServerConnection = nil
 H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = nil
@@ -4221,6 +4231,7 @@ local hostSummary = H.obj("UI_EndOfTheDay_C", { __isActor = false,
         GetChildrenCount = function() return #hostUnlocks end,
         GetChildAt = function(_, i) return hostUnlocks[i + 1] end }),
     UI_Statistic_MovieRent = panel("14"), UI_Statistic_EarningTotal = panel("$412.50"),
+    UI_Statistic_GameRent = panel("3"), UI_Statistic_GameSold_Income = panel("$4.99"),
     txt_Date = textBlock("Friday 12, Summer"), txt_LevelName = textBlock("Video Club"),
     txt_LevelUp = H.obj("TextBlock", { __isActor = false, Visibility = 1 }),
     ProgressBar_Level = H.obj("ProgressBar", { __isActor = false, Percent = 0.4 }),
@@ -4247,6 +4258,7 @@ local function summaryWidget()
     local inVp = false
     local w = H.obj("UI_EndOfTheDay_C", { __isActor = false,
         UI_Statistic_MovieRent = panel(""), UI_Statistic_EarningTotal = panel(""),
+        UI_Statistic_GameRent = panel("999"), UI_Statistic_GameSold_Income = panel("$9.99"),
         txt_Date = textBlock(""), txt_LevelName = textBlock(""),
         txt_LevelUp = H.obj("TextBlock", { __isActor = false, Visibility = 0,
             SetVisibility = function(self, v) self.Visibility = v end }),
@@ -4305,6 +4317,9 @@ check("a guest gets the host's summary on screen, filled in through the panels' 
       mine ~= nil and mine.UI_Statistic_MovieRent.shown == "14" and mine.UI_Statistic_EarningTotal.shown == "$412.50"
       and mine.txt_Date.Text:ToString() == "Friday 12, Summer" and mine.ProgressBar_Level.Percent == 0.4,
       mine and tostring(mine.UI_Statistic_MovieRent.shown) or "no widget")
+check("and the video-game rows too, not the designer's 999 / $9.99 (seen in the game)",
+      mine ~= nil and mine.UI_Statistic_GameRent.shown == "3" and mine.UI_Statistic_GameSold_Income.shown == "$4.99",
+      mine and tostring(mine.UI_Statistic_GameRent.shown) or "no widget")
 check("what the host's summary hides is hidden here too (\"LEVEL UP!\" when nobody levelled up)",
       mine ~= nil and mine.txt_LevelUp.Visibility == 1, mine and tostring(mine.txt_LevelUp.Visibility) or "no widget")
 check("with its buttons greyed out: the next day is the host's to start",
@@ -5339,8 +5354,10 @@ fakeNow = fakeNow + 1
 UE.beginFrame()
 GuestInput3.tickGuest()
 local fillSend = nil
-for _, u in ipairs(upSends) do if math.floor(u.rot.Roll + 0.5) == 117 then fillSend = u end end
-check("the level the guest's game has goes to the host", fillSend ~= nil and math.abs(fillSend.rot.Yaw - 30) < 0.01,
+-- Since 1.9.6 (F19, the coordinator's decision) the change goes, not the
+-- level: action 26, Yaw = 100 + change x 100 - here 0.6 -> 0.3, so 70.
+for _, u in ipairs(upSends) do if math.floor(u.rot.Roll + 0.5) == 126 then fillSend = u end end
+check("the change the guest's game made goes to the host", fillSend ~= nil and math.abs(fillSend.rot.Yaw - 70) < 0.01,
       fillSend and ("yaw %s"):format(tostring(fillSend.rot.Yaw)) or "nothing sent")
 asHost()
 local hostGuestPawn = H.obj("Player_Character_C", { GetAddress = function() return 0xC2 end,
@@ -5571,6 +5588,27 @@ check("the same order number again (the channel sends each twice) is not a secon
 act(21, 1, 3002, 90000, 8)
 check("a product above the store's level is refused, and the guest is told why",
       #T.ordered == 1 and lastAnswer():find("level 30", 1, true) ~= nil, lastAnswer())
+-- F18: no room at the delivery spot. The spawn place does not move. When
+-- the game said so inside the window (hosterr), the reply is quiet; when it
+-- did not, the mod's own line is the one notice.
+do
+    local GEq = require("guesterrors")
+    local realSpoken, realOrder = GEq.spoken, T.hostW["Market - Click on Button Product Event"]
+    local n = 0
+    T.hostW["Market - Click on Button Product Event"] = function() n = n + 1 end      -- placed nowhere
+    GEq.spoken = function() return n end      -- the game spoke once per refused click
+    sentStrings = {}
+    act(21, 1, 3001, 3500, 41)
+    check("a catalogue order with no room, which the game explained, is answered quietly",
+          n == 1 and lastAnswer():find("ok=0", 1, true) ~= nil and lastAnswer():find("q=1", 1, true) ~= nil
+          and lastAnswer():find("delivery spot", 1, true) == nil, lastAnswer())
+    GEq.spoken = function() return 0 end      -- the game said nothing
+    sentStrings = {}
+    act(21, 1, 3001, 3500, 42)
+    check("...and when the game said nothing, the mod's own line is the one notice",
+          lastAnswer():find("delivery spot", 1, true) ~= nil and lastAnswer():find("q=1", 1, true) == nil, lastAnswer())
+    GEq.spoken, T.hostW["Market - Click on Button Product Event"] = realSpoken, realOrder
+end
 
 -- A room on the map: what a click on it does on the host's own map.
 act(20, 3, 0, 0, 9)
@@ -5814,7 +5852,7 @@ local function bookScreen()
                 local c = H.obj("UI_StaffBook_CounterTop_C", { __isActor = false, Staff = s,
                     UI_Catalogue_Fired = H.obj("UI_Catalogue_ButtonBuy_C", { __isActor = false }) })
                 c[P.fire] = function(card, button)
-                    if button == nil then return end
+                    if button == nil or S.refuseFire then return end     -- (F18 case below: the game says no)
                     for i, x in ipairs(S.hired.items) do if x == card.Staff then table.remove(S.hired.items, i) break end end
                 end
                 c["Set Staff Job"] = function(card, job) card.Staff[F.job] = job end
@@ -5968,6 +6006,22 @@ check("a hire the game refuses says why: the second place opens at store level 2
       #S.hired.items == 2 and wire("stfres"):find("ok=0", 1, true) ~= nil and wire("stfres"):find("e=second", 1, true) ~= nil,
       wire("stfres"))
 S.places = 2
+-- F18: the game's own refusal already reached the guest (guesterrors.lua's
+-- hosterr, counted by GuestErrors.spoken): the book's reply only clears the
+-- guest's waiting state - one notice per refusal, not two.
+do
+    local GEq = require("guesterrors")
+    local realSpoken, calls = GEq.spoken, 0
+    GEq.spoken = function() calls = calls + 1 return calls > 1 and 1 or 0 end   -- the game speaks inside the window
+    S.places = 1
+    sentStrings = {}
+    act(22, 1, 1, 12000, 40)
+    local w = wire("stfres")
+    check("a refused hire the game already explained is answered quietly (one notice, not two)",
+          w:find("ok=0", 1, true) ~= nil and w:find("q=1", 1, true) ~= nil and w:find("e=", 1, true) == nil, w)
+    GEq.spoken = realSpoken
+    S.places = 2
+end
 -- A job, then a fire, on the employees' page.
 act(22, 4, 1, 11000, 13)
 check("a guest's job change is the card's own Set Staff Job on the host", S.hired.items[1][F.job] == 2
@@ -5976,6 +6030,27 @@ act(22, 2, 2, 15000, 14)
 check("a guest letting someone go is the card's own fire button on the host",
       #S.hired.items == 1 and S.hired.items[1][F.pay] == 11000 and wire("stfres"):find("ok=1", 1, true) ~= nil,
       ("%d hired; %s"):format(#S.hired.items, wire("stfres")))
+-- F18 on a path nobody traced: any refusal told after a guest window in
+-- which the game spoke to that guest is quiet (staffbook.lua gameSpoke).
+do
+    local GEq = require("guesterrors")
+    local realSpoken, calls = GEq.spoken, 0
+    GEq.spoken = function() calls = calls + 1 return calls > 1 and 1 or 0 end   -- the game speaks inside the window
+    S.refuseFire = true
+    sentStrings = {}
+    act(22, 2, 1, 11000, 43)
+    local w = wire("stfres")
+    check("a refused let-go the game already explained is answered quietly (any window, not just the traced ones)",
+          #S.hired.items == 1 and w:find("ok=0", 1, true) ~= nil and w:find("q=1", 1, true) ~= nil, w)
+    GEq.spoken = function() return 0 end
+    sentStrings = {}
+    act(22, 2, 1, 11000, 44)
+    w = wire("stfres")
+    check("...and one the game said nothing about keeps the mod's own line", w:find("ok=0", 1, true) ~= nil
+          and w:find("q=1", 1, true) == nil and w:find("in the store", 1, true) ~= nil, w)
+    S.refuseFire = nil
+    GEq.spoken = realSpoken
+end
 
 -- The guest's book, drawn from the host's lists with the game's own cards.
 asGuest()
@@ -6952,6 +7027,55 @@ Computer.onGuest(guestPC, { X = 1, Y = 4121823, Z = 2 }, { Pitch = 8, Yaw = 0, R
 check("an order the store cannot pay for is refused, not attempted",
       handled == 1 and answers[2] and answers[2].ok == "0", ("handled %d, answer %s"):format(handled,
       tostring(answers[2] and answers[2].ok)))
+-- F18: the host's handler refuses (no room) and the game's line went to the
+-- guest (guesterrors.lua): the computer's reply only clears the wait.
+do
+    local GEq = require("guesterrors")
+    local realSpoken, realBuy = GEq.spoken, screenW["Market - Click on Button Product Event"]
+    local refusals, keepMoney = 0, gm.Money
+    screenW["Market - Click on Button Product Event"] = function() refusals = refusals + 1 end
+    GEq.spoken = function() return refusals end
+    gm.Money = 100000
+    local before = #answers
+    Computer.onGuest(guestPC, { X = 1, Y = 4121823, Z = 2 }, { Pitch = 40, Yaw = 0, Roll = 0 })
+    local a = answers[before + 1] or {}
+    check("a computer order the game refused and explained is answered quietly (one notice, not two)",
+          refusals == 1 and a.ok == "0" and a.q == "1" and a.t == "", ("refused %d, ok %s q %s t %s"):format(refusals,
+          tostring(a.ok), tostring(a.q), tostring(a.t)))
+    GEq.spoken, screenW["Market - Click on Button Product Event"] = realSpoken, realBuy
+    gm.Money = keepMoney
+    while #answers > before do table.remove(answers) end     -- the checks below count answers from here
+end
+
+-- A FREE bundle (the first day's market - seen in the game): no money moves,
+-- so the order is judged by the market's offer changing.
+do
+    local PRICE_ = "Price_3_9D992E0B47068A11C8DF34B668581079"
+    local BCLS = "/Game/VideoStore/asset/prop/Computer/UI/UI_Computer_Product-Bundle.UI_Computer_Product-Bundle_C"
+    local keepCls, keepBundles = H.staticObjects[BCLS], mk["Marketplace Movie Bundles of the Day"]
+    H.staticObjects[BCLS] = H.obj("WidgetBlueprintGeneratedClass", { __isActor = false })
+    local b1, b2 = { [PRICE_] = 0 }, { [PRICE_] = 0 }
+    mk["Marketplace Movie Bundles of the Day"] = { b1, b2, GetArrayNum = function() return 2 end }
+    local claims = 0
+    screenW["Market - Click on Button Bundle Movie Event"] = function(_, _, e)
+        claims = claims + 1
+        if e == b1 then b2[PRICE_] = 10000 end           -- the game's next bundle stops being free
+    end
+    local before, keepMoney = #answers, gm.Money
+    Computer.onGuest(guestPC, { X = 2, Y = 1, Z = 0 }, { Pitch = 50, Yaw = 0, Roll = 0 })
+    local a = answers[before + 1] or {}
+    check("a guest's free bundle the host's game handed out is answered as ordered, not as refused",
+          claims == 1 and gm.Money == keepMoney and a.ok == "1", ("claims %d, ok %s, t %s"):format(claims,
+          tostring(a.ok), tostring(a.t)))
+    screenW["Market - Click on Button Bundle Movie Event"] = function() claims = claims + 1 end
+    Computer.onGuest(guestPC, { X = 2, Y = 1, Z = 0 }, { Pitch = 51, Yaw = 0, Roll = 0 })
+    a = answers[before + 2] or {}
+    check("... and one the game did not hand out (nothing changed) is still refused",
+          claims == 2 and a.ok == "0", ("claims %d, ok %s"):format(claims, tostring(a.ok)))
+    screenW["Market - Click on Button Bundle Movie Event"] = nil
+    mk["Marketplace Movie Bundles of the Day"], H.staticObjects[BCLS] = keepBundles, keepCls
+    while #answers > before do table.remove(answers) end
+end
 
 -- The Search page: a guest's SKU answered from the game's own search, once.
 Computer.onGuest(guestPC, { X = 5, Y = 4121823, Z = 0 }, { Pitch = 9, Yaw = 0, Roll = 0 })
@@ -8516,6 +8640,1298 @@ end)()
     H.theWorld.NetDriver.ServerConnection = conn
     PS.reset()
 end)()
+
+-- REPORTED (3 Dec 2026, a new store with the tutorial on, the host with a
+-- friend over the internet): a guest's design-tool picker ("Materials List")
+-- stayed on the host's screen, the guest's third shelf put the Design Tool
+-- tutorial on the host's screen with no cursor for it, and the host saw a
+-- screen effect while the guest was in the store editor. The host runs a
+-- guest's action as player 0 (guestinput.lua asGuest); hostguard.lua puts
+-- back what that did to the host's screen.
+;(function()
+    print("\n-- a guest's action leaves the host's screen as it was --")
+    local HG = require("hostguard")
+    local GI = require("guestinput")
+    local Nat = require("native")
+    local Chan2 = require("rpcchan")
+    HG.reset()
+    UE.endFrame()
+    local saved = { server = UE.IsServer, client = UE.IsClient, pc = UE.GetPlayerController, pawn = UE.GetPawn,
+                    world = UE.GetWorld, gm = UE.GetGameMode, sendTo = Chan2.sendTo }
+    local WBL = "/Script/UMG.Default__WidgetBlueprintLibrary"
+    local KML = "/Script/Engine.Default__KismetMaterialLibrary"
+    local GS = "/Script/Engine.Default__GameplayStatics"
+    local UW = "/Script/UMG.UserWidget"
+    local MPC = "/Game/VideoStore/core/shader/environment/MF/Designable.Designable"
+    local keep = {}
+    for _, p in ipairs({ WBL, KML, GS, UW, MPC }) do keep[p] = H.staticObjects[p] end
+
+    -- The host's screen: its controller, its pawn (the hand tool), the
+    -- viewport, the store's EditMode actor and the Designable parameter.
+    local world = H.obj("World", { __isActor = false })
+    local hostPawn = H.obj("Player_Character_C", { ["Current Tool in hand"] = 0, GetAddress = function() return 0x7100 end })
+    local view = hostPawn
+    local hostPC = H.obj("Core_Player_Controller_C", { bShowMouseCursor = false, ["In UI only"] = false, Pawn = hostPawn,
+        GetAddress = function() return 0x7000 end,
+        GetViewTarget = function() return view end,
+        SetViewTargetWithBlend = function(_, t) view = t end })
+    local guestPawn = H.obj("Player_Character_C", { ["Current Tool in hand"] = 0, GetAddress = function() return 0x7300 end })
+    local guestPC = H.obj("Core_Player_Controller_C", { Pawn = guestPawn, GetAddress = function() return 0x7200 end })
+    local viewport = {}
+    local function widget(cls)
+        local w = H.obj(cls, { __isActor = false })
+        local id = 0x8000 + #viewport + math.random(1, 100000) * 16
+        w.GetAddress = function() return id end
+        w.IsInViewport = function(self) for _, v in ipairs(viewport) do if v == self then return true end end return false end
+        w.AddToViewport = function(self) viewport[#viewport + 1] = self end
+        w.RemoveFromParent = function(self)
+            for i = #viewport, 1, -1 do if viewport[i] == self then table.remove(viewport, i) end end
+        end
+        return w
+    end
+    local hostHudShown = widget("UI_Player_Interface_C")
+    hostHudShown:AddToViewport()
+    local listed = 0
+    H.staticObjects[UW] = H.obj("Class", { __isActor = false })
+    H.staticObjects[WBL] = H.obj("WidgetBlueprintLibrary", { __isActor = false,
+        GetAllWidgetsOfClass = function(_, ctx, out, cls, top)
+            listed = listed + 1
+            for i, v in ipairs(viewport) do out[i] = v end
+        end })
+    local param = 0.0
+    H.staticObjects[MPC] = H.obj("MaterialParameterCollection", { __isActor = false })
+    H.staticObjects[KML] = H.obj("KismetMaterialLibrary", { __isActor = false,
+        GetScalarParameterValue = function(_, ctx, c, name) return param end,
+        SetScalarParameterValue = function(_, ctx, c, name, v)
+            if type(name) ~= "table" or not name.__fname then error("not an FName") end
+            param = v
+        end })
+    local isPaused = false
+    H.staticObjects[GS] = H.obj("GameplayStatics", { __isActor = false,
+        IsGamePaused = function() return isPaused end,
+        SetGamePaused = function(_, ctx, p) isPaused = p return true end })
+    local pp = H.obj("PostProcessComponent", { __isActor = false, bEnabled = false })
+    local em = H.spawn("EditMode_C", { PostProcess = pp, ["Toggle EditMode"] = function(self, on) self.PostProcess.bEnabled = on end })
+    UE.IsServer = function() return true end
+    UE.IsClient = function() return false end
+    UE.GetPlayerController = function() return hostPC end
+    UE.GetPawn = function() return hostPawn end
+    UE.GetWorld = function() return world end
+    local tips = {}
+    Chan2.sendTo = function(pc, kind, f) tips[#tips + 1] = { pc = pc, kind = kind, t = f.t, f = f } return 1 end
+    local windows = 0
+    Nat._fake({
+        rt_version = function() return 2, "RewindNative (fake)" end,
+        rt_hook_return = function() return 0xD8 end,
+        rt_redirect_begin = function() windows = windows + 1 return 0 end,
+        rt_redirect_end = function() return 1 end,
+        rt_unhook_all = function() return 0 end,
+        rt_stats = function() return 4, 0xD8, 0, 0 end,
+        rt_read_ptr = function() return nil end,
+    })
+
+    -- The replay of the guest's third shelf and design tool, as the game ran
+    -- it on the host: the picker on the viewport (Show Skin UI @1208), the
+    -- quest's popup (Popup BeginPlay @94, Set UI mode on player 0 - which
+    -- the redirect makes the guest's), the store's EditMode effect and the
+    -- Designable parameter (Change Tool UI @950, Change Tool @11864), and
+    -- the end of the day, which is the store's.
+    local closedAs, nextQuest = nil, false
+    local popupWidget = widget("UI_Popup_C")
+    local endOfDay = widget("UI_EndOfTheDay_C")
+    local picker = widget("UI_SkinMode_C")
+    local function replay()
+        picker:AddToViewport()
+        endOfDay:AddToViewport()
+        popupWidget:AddToViewport()
+        H.spawn("Popup_C", { ["Popup Widget"] = popupWidget, Title = FText("DESIGN TOOL"),
+            Description = FText("Use your <name>Design Tool</> (None) to change the look of the walls."),
+            ["Clicked OK_Event"] = function(self)
+                closedAs = windows
+                self["Popup Widget"]:RemoveFromParent()
+                nextQuest = true                      -- "Popup close" -> Create Next Quest
+            end })
+        em["Toggle EditMode"](em, true)
+        param = 1.0
+        hostPC.bShowMouseCursor = true
+        hostPC["In UI only"] = true
+        isPaused = true
+        return true, 3, nil
+    end
+    local ok, swaps = HG.wrap(guestPC, replay)
+    local onScreen = {}
+    for _, v in ipairs(viewport) do onScreen[#onScreen + 1] = UE.ClassNameOf(v) end
+    check("a widget a guest's replay put on the host's viewport is taken off (the Materials List)",
+          ok == true and swaps == 3 and not picker:IsInViewport() and listed >= 2,
+          table.concat(onScreen, ","))
+    check("... but the store's own screens stay (the end of the day)", endOfDay:IsInViewport() and hostHudShown:IsInViewport(),
+          table.concat(onScreen, ","))
+    check("a tutorial popup the replay made is closed by its own OK, as the guest, so the quest goes on",
+          not popupWidget:IsInViewport() and closedAs ~= nil and closedAs == windows and nextQuest,
+          ("closed in window %s of %d"):format(tostring(closedAs), windows))
+    check("... and the same popup goes to the guest's own screen, without the key it could not find",
+          #tips == 1 and tips[1].pc == guestPC and tips[1].kind == "popup"
+          and tips[1].f.ti == "DESIGN TOOL"
+          and tips[1].f.de == "Use your <name>Design Tool</> to change the look of the walls."
+          and tips[1].f.ok == "1",
+          tips[1] and (tips[1].kind .. " " .. tostring(tips[1].f.de)) or "nothing sent")
+    check("the store's edit-mode effect and the design highlight are put back for the host",
+          pp.bEnabled == false and param == 0.0, ("edit %s, highlight %s"):format(tostring(pp.bEnabled), tostring(param)))
+    check("the host's cursor, input mode and pause are put back",
+          hostPC.bShowMouseCursor == false and hostPC["In UI only"] == false and isPaused == false,
+          ("%s %s %s"):format(tostring(hostPC.bShowMouseCursor), tostring(hostPC["In UI only"]), tostring(isPaused)))
+
+    -- Nested windows: only the outermost looks.
+    listed = 0
+    HG.wrap(guestPC, function() return HG.wrap(guestPC, function() return true end) end)
+    check("a window inside a window is looked at once", listed == 2, ("%d listing(s)"):format(listed))
+
+    -- What changed while the host has the move tool stays as the host had it.
+    hostPawn["Current Tool in hand"] = 1
+    em["Toggle EditMode"](em, true)
+    HG.wrap(guestPC, function() em["Toggle EditMode"](em, false) return true end)
+    check("a guest's hand tool does not switch off the host's own edit mode", pp.bEnabled == true, tostring(pp.bEnabled))
+
+    -- Outside any replay: the effect follows the host's tool, whoever
+    -- switched it.
+    hostPawn["Current Tool in hand"] = 0
+    pp.bEnabled, param = true, 1.0
+    HG.tickHost(1000.0)
+    check("the host on the hand tool never keeps a guest's edit-mode effect or highlight",
+          pp.bEnabled == false and param == 0.0, ("edit %s, highlight %s"):format(tostring(pp.bEnabled), tostring(param)))
+    hostPawn["Current Tool in hand"] = 2
+    param = 1.0
+    HG.tickHost(1001.0)
+    check("... and with its own design tool the host keeps both", pp.bEnabled == true and param == 1.0,
+          ("edit %s, highlight %s"):format(tostring(pp.bEnabled), tostring(param)))
+
+    -- The guest: its own EditMode actor follows its own tool.
+    UE.IsServer = function() return false end
+    UE.IsClient = function() return true end
+    UE.GetPawn = function() return guestPawn end
+    guestPawn["Current Tool in hand"] = 1
+    pp.bEnabled = false
+    HG.tickGuest(2000.0)
+    check("a guest in the store editor gets the edit-mode effect on its own screen", pp.bEnabled == true, tostring(pp.bEnabled))
+    guestPawn["Current Tool in hand"] = 0
+    HG.tickGuest(2001.0)
+    check("... and loses it with the hand tool", pp.bEnabled == false, tostring(pp.bEnabled))
+
+    -- The replay itself: a click with the design tool is the guest's own
+    -- game's (it opens its own picker); the host makes none for it.
+    local looked = 0
+    local designer = H.obj("Player_Character_C", { ["Current Tool in hand"] = 2,
+        ["Look At Test"] = function() looked = looked + 1 end,
+        ["Trace from Camera Stop looking At"] = function() end })
+    local designerPC = H.obj("Core_Player_Controller_C", { Pawn = designer, GetAddress = function() return 0x7400 end })
+    designer.GetAddress = function() return 0x7500 end
+    local before = windows
+    GI._replay(designerPC, 1, { X = 0, Y = 0, Z = 150 }, UE.rotArg({ Pitch = -30, Yaw = 0, Roll = 0 }))
+    check("a guest's click with the design tool is not replayed on the host (no picker there)",
+          windows == before and looked == 0, ("%d window(s), looked %d"):format(windows - before, looked))
+    designer["Current Tool in hand"] = 3
+    GI._replay(designerPC, 1, { X = 0, Y = 0, Z = 150 }, UE.rotArg({ Pitch = -30, Yaw = 0, Roll = 0 }))
+    designer["Current Tool in hand"] = 1
+    GI._replay(designerPC, 1, { X = 0, Y = 0, Z = 150 }, UE.rotArg({ Pitch = -30, Yaw = 0, Roll = 0 }))
+    check("... nor with the mesh tool, while a click with the move tool still is",
+          windows == before + 1 and looked == 1, ("%d window(s), looked %d"):format(windows - before, looked))
+
+    for p, o in pairs(keep) do H.staticObjects[p] = o end
+    H.world.objects["Popup_C"], H.world.objects["EditMode_C"] = nil, nil
+    UE.IsServer, UE.IsClient, UE.GetPlayerController, UE.GetPawn = saved.server, saved.client, saved.pc, saved.pawn
+    UE.GetWorld, UE.GetGameMode, Chan2.sendTo = saved.world, saved.gm, saved.sendTo
+    HG.reset()
+
+    -- The stand-in HUD (guestinput.lua): the picker it made comes off the
+    -- viewport, and a quest line it was given goes to the host's tracker.
+    local box = { kids = {} }
+    local line = H.obj("Quest_UI_C", { __isActor = false })
+    box.kids[1] = line
+    local standIn = H.obj("UI_Player_Interface_C", { __isActor = false, ["In Skin UI"] = true,
+        ["Material UI"] = picker,
+        ["Quest_Global-Interface_UI"] = H.obj("Quest_Global-Interface_UI_C", { __isActor = false,
+            VBOX_Quest = H.obj("VerticalBox", { __isActor = false,
+                GetChildrenCount = function() return #box.kids end,
+                GetChildAt = function(_, i) return box.kids[i + 1] end }) }) })
+    local added = {}
+    local hostHud2 = H.obj("UI_Player_Interface_C", { __isActor = false,
+        ["Quest_Global-Interface_UI"] = H.obj("Quest_Global-Interface_UI_C", { __isActor = false,
+            ["Add Quest to UI"] = function(_, l)
+                added[#added + 1] = l
+                for i = #box.kids, 1, -1 do if box.kids[i] == l then table.remove(box.kids, i) end end
+            end }) })
+    picker:AddToViewport()
+    GI._tidyStandIn(standIn, hostHud2)
+    check("the stand-in's design-tool picker comes off the host's viewport and its Skin UI flag is cleared",
+          not picker:IsInViewport() and standIn["In Skin UI"] == false, tostring(standIn["In Skin UI"]))
+    check("a quest started inside a guest's replay is put on the host's tracker",
+          #added == 1 and added[1] == line and #box.kids == 0, ("%d moved"):format(#added))
+    -- SEEN in the game (3 Dec 05:40): the stand-in's box starts with the
+    -- designer's sample lines; only a line the window added may move.
+    local sample1, sample2 = H.obj("Quest_UI_C", { __isActor = false }), H.obj("Quest_UI_C", { __isActor = false })
+    box.kids = { sample1, sample2 }
+    added = {}
+    local before = GI._questLines(standIn)
+    local fresh = H.obj("Quest_UI_C", { __isActor = false })
+    box.kids[3] = fresh                         -- the guest's action started a quest
+    GI._tidyStandIn(standIn, hostHud2, before)
+    check("only the quest line the guest's window added goes to the host - never the stand-in's sample lines",
+          #added == 1 and added[1] == fresh and #box.kids == 2, ("%d moved"):format(#added))
+
+    UE.endFrame()
+end)()
+
+do
+print("\n-- a refusal by the host's game reaches the guest it was for --")
+local GE, Native, Chan = require("guesterrors"), require("native"), require("rpcchan")
+local ERR = "/Game/VideoStore/core/widget/function/UI_Function.UI_Function_C:Show Error To Player"
+local HUDERR = "/Game/VideoStore/core/widget/game_ui/UI_Player_Interface.UI_Player_Interface_C:Show Error"
+local savedS, savedP, savedSend, savedC = UE.IsServer, Native.playingAs, Chan.sendTo, UE.IsClient
+H.staticObjects[ERR] = H.obj("Function", { __isActor = false })
+local guest = H.obj("PlayerController", {})
+local sent = {}
+Chan.sendTo = function(pc, t, f) sent[#sent + 1] = { pc = pc, t = t, f = f }; return true end
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+GE._rearm()
+GE.tick()
+check("the error hook is made", H.hooks[ERR] ~= nil)
+local function msg(s) return { get = function() return { ToString = function() return s end } end } end
+Native.playingAs = function() return guest end
+if H.hooks[ERR] then
+    H.hooks[ERR](nil, msg("Not enough money"))
+    H.hooks[ERR](nil, msg("Not enough money"))      -- the same line twice: once
+end
+Native.playingAs = function() return nil end
+if H.hooks[ERR] then H.hooks[ERR](nil, msg("The host's own refusal")) end
+check("the guest whose action it was is told, once", #sent == 1 and sent[1].pc == guest
+      and sent[1].t == "hosterr" and sent[1].f.t == "Not enough money", #sent)
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+local Hud = require("hud")
+local savedN, shown = Hud.notice, nil
+Hud.notice = function(t, e) shown = { t = t, e = e } end
+GE._onHostError({ t = "Not enough money" })
+check("the guest's HUD shows it as an error", shown and shown.t == "Not enough money" and shown.e == true)
+shown = nil
+H.staticObjects[HUDERR] = H.obj("Function", { __isActor = false })
+GE._rearm()
+GE.tick()
+check("the guest watches its own HUD's Show Error", H.hooks[HUDERR] ~= nil)
+if H.hooks[HUDERR] then H.hooks[HUDERR](nil, msg("Hands full")) end     -- the guest's own HUD showed it
+GE._onHostError({ t = "Hands full" })
+check("a refusal the guest's own game already showed is not shown twice", shown == nil, shown and shown.t)
+-- F18: every refusal line the game's own words carried to a guest is
+-- counted, so the module's reply for it stays quiet. One REPEAT held back
+-- reached nobody this time: not counted, the module's reply is the notice.
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+Native.playingAs = function() return guest end
+local n0 = GE.spoken(guest)
+GE._forward(msg("No room"))
+GE._forward(msg("No room"))           -- held back by REPEAT: not shown, not counted
+check("each refusal line sent to a guest is counted, one held back is not (so the guest still hears one)",
+      GE.spoken(guest) == n0 + 1 and GE.spoken(H.obj("PlayerController", {})) == 0, GE.spoken(guest) - n0)
+-- The guest: a quiet reply clears the wait and shows nothing.
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+shown = nil
+local notes = 0
+Hud.notice = function() notes = notes + 1 end
+require("staffbook")._onResult({ ok = "0", t = "", q = "1" })
+require("uimachines")._onResult({ ok = "0", t = "", q = "1" })
+require("computer")._onResult({ ok = "0", t = "", q = "1" })
+check("a quiet reply (the game already said why) shows nothing on the guest, in all three modules", notes == 0, notes)
+require("uimachines")._onResult({ ok = "0", t = "No room.", })
+check("...a normal one still does", notes == 1, notes)
+Hud.notice = savedN
+UE.IsServer, Native.playingAs, Chan.sendTo, UE.IsClient = savedS, savedP, savedSend, savedC
+H.staticObjects[ERR], H.hooks[ERR], H.staticObjects[HUDERR], H.hooks[HUDERR] = nil, nil, nil, nil
+end
+
+do
+print("\n-- the counter's note is read on the guest's own screen --")
+local GI = require("guestinput")
+local note = H.obj("Letter-Paper_C", {})
+local shelf = H.obj("Shelve_C", {})
+check("a click on the note is the guest's own game's, never replayed on the host",
+      GI._screenMachine(note) == true)
+check("a click on a shelf still goes to the host", GI._screenMachine(shelf) == false)
+end
+
+do
+print("\n-- another player's flashlight and rain stay on their own screen --")
+local RF = require("remotefx")
+RF.reset()
+H.reset()
+UE.endFrame()
+local savedPawn, savedSA = UE.GetPawn, UE.IsStandalone
+UE.IsStandalone = function() return false end
+local function pawn(addr, lightOn, rainOn)
+    local light = H.obj("SpotLightComponent", { __isActor = false, vis = lightOn,
+        IsVisible = function(self) return self.vis end,
+        SetVisibility = function(self, v) self.vis = v end })
+    local function fx(on)
+        return H.obj("NiagaraComponent", { __isActor = false, on = on,
+            IsActive = function(self) return self.on end,
+            Deactivate = function(self) self.on = false end })
+    end
+    local p = H.spawn("Player_Character_C", { ["Head Flashlight"] = light, vfx_Rain = fx(rainOn), vfx_Snow = fx(false),
+        GetAddress = function() return addr end, weather = 0 })
+    p["Weather Update Event"] = function(self) self.weather = self.weather + 1; self.vfx_Rain.on = true end
+    return p
+end
+local mine = pawn(0x9100, true, true)
+local other = pawn(0x9200, true, true)
+local third = pawn(0x9300, true, false)
+UE.GetPawn = function() return mine end
+RF.tick(100)
+check("another player's flashlight is hidden here", other["Head Flashlight"].vis == false and third["Head Flashlight"].vis == false)
+check("another player's rain is switched off here", other.vfx_Rain.on == false)
+check("our own flashlight and rain are left alone", mine["Head Flashlight"].vis == true and mine.vfx_Rain.on == true)
+other.vfx_Rain.on = true                      -- the weather changed: the game turned it back on
+RF.tick(100.2)
+check("not again before half a second", other.vfx_Rain.on == true)
+RF.tick(100.6)
+check("the weather turning it back on is undone again", other.vfx_Rain.on == false)
+UE.GetPawn = function() return other end      -- that pawn became this copy's own
+UE.endFrame()
+RF.tick(101.2)
+check("a pawn that becomes ours gets its flashlight back", other["Head Flashlight"].vis == true)
+check("...and its weather from the game's own event", other.weather == 1 and other.vfx_Rain.on == true)
+check("the pawn that is no longer ours is quietened", mine["Head Flashlight"].vis == false and mine.vfx_Rain.on == false)
+UE.GetPawn = function() return nil end
+local before = third["Head Flashlight"].vis
+third["Head Flashlight"].vis = true
+RF.tick(102)
+check("no pawn of our own: nothing is touched", third["Head Flashlight"].vis == true)
+UE.GetPawn, UE.IsStandalone = savedPawn, savedSA
+RF.reset()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- a tutorial popup goes to the player who caused it; every guest sees the store's quests --")
+local Tut, Chan3 = require("tutorials"), require("rpcchan")
+Tut.reset()
+H.reset()
+UE.endFrame()
+local keep = { server = UE.IsServer, client = UE.IsClient, sa = UE.IsStandalone, pawn = UE.GetPawn, gm = UE.GetGameMode,
+               pcs = UE.GetAllPlayerControllers, isLocal = UE.IsLocalController, send = Chan3.sendTo, ready = Chan3.isReady,
+               setText = UE.setText, gs = UE.GetGameplayStatics, find = UE.staticFind, load = UE.load,
+               findObject = UE.findObject, world = UE.GetWorld, pc = UE.GetPlayerController }
+UE.IsServer, UE.IsClient, UE.IsStandalone = function() return true end, function() return false end, function() return false end
+Chan3.isReady = function() return true end
+local sent = {}
+Chan3.sendTo = function(pc, k, f) sent[#sent + 1] = { pc = pc, k = k, f = f } return true end
+local hostPC = H.obj("Core_Player_Controller_C", { IsLocalController = function() return true end })
+local guestPC = H.obj("Core_Player_Controller_C", { IsLocalController = function() return false end })
+UE.IsLocalController = function(pc) return pc == hostPC end
+UE.GetAllPlayerControllers = function() return { hostPC, guestPC } end
+local hostPawn = H.spawn("Player_Character_C", { Controller = hostPC, GetAddress = function() return 0xC100 end })
+local guestPawn = H.spawn("Player_Character_C", { Controller = guestPC, GetAddress = function() return 0xC200 end })
+UE.GetPawn = function() return hostPawn end
+local inside = {}
+local zone = H.spawn("Quest_Base_TriggerZone_C", { GetAddress = function() return 0xC300 end,
+    Cube = H.obj("BoxComponent", { __isActor = false, IsOverlappingActor = function(_, a) return inside[a] == true end }) })
+local function popup(title, addr)
+    local w = H.obj("UI_Popup_C", { __isActor = false, onScreen = true, RemoveFromParent = function(self) self.onScreen = false end })
+    return H.spawn("Popup_C", { Title = FText(title), Description = FText("Read this."), ["OK Button Visible"] = true,
+        ["Popup Class"] = H.obj("WidgetBlueprintGeneratedClass", { __isActor = false }), ["Popup Widget"] = w,
+        GetAddress = function() return addr end, closed = 0,
+        ["Clicked OK_Event"] = function(self) self.closed = self.closed + 1 end })
+end
+-- The host's own popup, nobody else near a zone: it stays the host's.
+local own = popup("THE HOST'S OWN", 0xD100)
+Tut.tickHost(10)
+check("a popup with no guest cause stays on the host", own.closed == 0 and #sent == 0, #sent)
+-- The guest walks into a quest trigger zone; the host is not in it.
+inside[guestPawn] = true
+UE.endFrame()
+Tut.tickHost(11)
+local c = Tut._causes()
+check("a guest's pawn entering a quest zone is noted as that guest's cause", #c == 1 and c[1].why == "zone", #c)
+local zp = popup("PICK UP MOVIES", 0xD200)
+UE.endFrame()
+Tut.tickHost(11.3)
+check("the popup that follows goes to that guest's screen",
+      #sent == 1 and sent[1].pc == guestPC and sent[1].k == "popup" and sent[1].f.ti == "PICK UP MOVIES"
+      and sent[1].f.de == "Read this." and sent[1].f.ok == "1" and sent[1].f.cls ~= "", #sent)
+check("...and is closed on the host by its own OK, so the quest goes on", zp.closed == 1 and zp["Popup Widget"].onScreen == false)
+check("the host's own earlier popup is still untouched", own.closed == 0)
+UE.endFrame()
+Tut.tickHost(11.6)
+check("a staying guest is not a new cause", #Tut._causes() == 1)
+-- The host is in the zone too: the step is the host's as much as the guest's.
+inside[guestPawn] = false
+UE.endFrame()
+Tut.tickHost(12)
+inside[guestPawn], inside[hostPawn] = true, true
+UE.endFrame()
+Tut.tickHost(12.3)
+check("both in the zone: no guest cause", #Tut._causes() == 1)
+-- A cause too old: the host's later popup is the host's.
+local late = popup("LATER", 0xD300)
+UE.endFrame()
+Tut.tickHost(20)
+check("a popup long after the guest's step stays on the host", late.closed == 0 and #sent == 1)
+-- A popup hostguard handled inside a window is not looked at again.
+Tut.noteCause(guestPC, "flyers", 20.4)
+local handled = popup("HANDLED", 0xD400)
+Tut.handled(handled)
+UE.endFrame()
+Tut.tickHost(20.5)
+check("a popup handled inside a window is left alone", handled.closed == 0 and #sent == 1)
+
+-- The quest list, as the host's HUD shows it.
+local function block(s) return H.obj("TextBlock", { __isActor = false, GetText = function() return FText(s) end }) end
+local function line(n, o, p, b, pct)
+    return H.obj("Quest_UI_C", { __isActor = false, txt_Questname = block(n),
+        ["Quest-Objectif_UI"] = H.obj("Quest-Objectif_UI_C", { __isActor = false, txt_objectifName = block(o),
+            txt_progression = block(p), txt_objectif = block(b) }),
+        ProgressBar = H.obj("ProgressBar", { __isActor = false, Percent = pct }) })
+end
+local kids = { line("PLACE SHELVES", "Shelves placed", "2", "3", 0.6667), line("OPEN THE STORE", "Open", "0", "1", 0) }
+local box = H.obj("VerticalBox", { __isActor = false, GetChildrenCount = function() return #kids end,
+    GetChildAt = function(_, i) return kids[i + 1] end })
+local hud = H.obj("UI_Player_Interface_C", { __isActor = false,
+    ["Quest_Global-Interface_UI"] = H.obj("Quest_Global-Interface_UI_C", { __isActor = false, VBOX_Quest = box }) })
+UE.GetGameMode = function() return H.obj("Core_Gamemode_C", { ["UI Game Interface"] = hud }) end
+sent = {}
+Tut.tickHost(30)
+local q = sent[#sent]
+check("the store's quest list goes to the guest", q and q.pc == guestPC and q.k == "quests" and q.f.n == "2"
+      and q.f.n1 == "PLACE SHELVES" and q.f.o1 == "Shelves placed" and q.f.p1 == "2" and q.f.b1 == "3"
+      and q.f.c1 == "0.667" and q.f.n2 == "OPEN THE STORE", q and q.f.n)
+local count = #sent
+Tut.tickHost(31.1)
+check("an unchanged list is not sent again within a few seconds", #sent == count)
+kids[1]["Quest-Objectif_UI"].txt_progression = block("3")
+Tut.tickHost(32.2)
+check("a changed list is sent at once", #sent == count + 1 and sent[#sent].f.p1 == "3")
+
+-- The guest: the popup is the game's own, spawned here.
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+local texts, spawned = {}, nil
+UE.setText = function(o, prop, s) o[prop] = s texts[prop] = s return true end
+local widgetCls = H.obj("WidgetBlueprintGeneratedClass", { __isActor = false })
+UE.staticFind = function(path)
+    if path == "/Game/VideoStore/core/blueprint/popup/Popup.Popup_C" then return H.obj("BlueprintGeneratedClass", { __isActor = false }) end
+    if path == "/Game/UI/UI_Popup.UI_Popup_C" then return widgetCls end
+    return nil
+end
+UE.load = function() return nil end
+UE.GetWorld = function() return H.obj("World", { __isActor = false }) end
+UE.GetGameplayStatics = function()
+    return H.obj("GameplayStatics", { __isActor = false,
+        BeginDeferredActorSpawnFromClass = function() spawned = H.obj("Popup_C", { SetReplicates = function() end }) return spawned end,
+        FinishSpawningActor = function(_, a)
+            -- Its BeginPlay: the widget of its Popup Class, with the words set before it.
+            if a["Popup Class"] == widgetCls and a.Title then a["Popup Widget"] = H.obj("UI_Popup_C", { __isActor = false }) end
+        end })
+end
+Tut._onPopup({ ti = "FLYERS", de = "Hand them out.", cls = "/Game/UI/UI_Popup.UI_Popup_C", ok = "1" })
+check("the guest's own game spawns the same popup, its words set before its BeginPlay",
+      spawned and spawned.Title == "FLYERS" and spawned.Description == "Hand them out."
+      and spawned["OK Button Visible"] == true and UE.valid(spawned["Popup Widget"]))
+local Hud = require("hud")
+local savedNotice, noticed = Hud.notice, nil
+Hud.notice = function(t) noticed = t end
+spawned = nil
+Tut._onPopup({ ti = "ODD", de = "No widget class here.", cls = "", ok = "1" })
+check("a popup that cannot be made here comes as a notice", spawned == nil and noticed == "ODD: No widget class here.", noticed)
+Hud.notice = savedNotice
+
+-- The guest: the store's lines in the HUD's own quest panel, its own lines out.
+local made = {}
+local gKids = {}
+local function gBlock() return H.obj("TextBlock", { __isActor = false, t = "",
+    GetText = function(self) return FText(self.t) end, SetText = function(self, v) self.t = v:ToString() end }) end
+local mineOld = H.obj("Quest_UI_C", { __isActor = false, RemoveFromParent = function(self)
+    for i = #gKids, 1, -1 do if gKids[i] == self then table.remove(gKids, i) end end end })
+gKids[1] = mineOld
+local gBox = H.obj("VerticalBox", { __isActor = false, GetChildrenCount = function() return #gKids end,
+    GetChildAt = function(_, i) return gKids[i + 1] end })
+local shown = nil
+local gPanel = H.obj("Quest_Global-Interface_UI_C", { __isActor = false, VBOX_Quest = gBox,
+    SetVisibility = function(_, v) shown = v end,
+    ["Add Quest to UI"] = function(_, w) gKids[#gKids + 1] = w end })
+local gHud = H.obj("UI_Player_Interface_C", { __isActor = false, ["Quest_Global-Interface_UI"] = gPanel })
+local savedFind = Hud.find
+Hud.find = function() return gHud end
+local questCls = H.obj("WidgetBlueprintGeneratedClass", { __isActor = false })
+UE.staticFind = function(path) if path:find("Quest_UI") then return questCls end return nil end
+UE.findObject = function(path)
+    if path == "/Script/UMG.Default__WidgetBlueprintLibrary" then
+        return H.obj("WidgetBlueprintLibrary", { __isActor = false, Create = function(_, w, cls)
+            local qw = H.obj("Quest_UI_C", { __isActor = false, txt_Questname = gBlock(),
+                ["Quest-Objectif_UI"] = H.obj("Quest-Objectif_UI_C", { __isActor = false,
+                    txt_objectifName = gBlock(), txt_progression = gBlock(), txt_objectif = gBlock() }),
+                ProgressBar = H.obj("ProgressBar", { __isActor = false, SetPercent = function(self, p) self.p = p end }) })
+            qw.RemoveFromParent = function(self) for i = #gKids, 1, -1 do if gKids[i] == self then table.remove(gKids, i) end end end
+            made[#made + 1] = qw
+            return qw
+        end })
+    end
+    return nil
+end
+Tut._onQuests(q.f)
+Tut.tickGuest(40)
+check("the guest's quest panel shows the store's lines in the game's own widgets",
+      #gKids == 2 and gKids[1].txt_Questname.t == "PLACE SHELVES"
+      and gKids[1]["Quest-Objectif_UI"].txt_progression.t == "2" and gKids[1]["Quest-Objectif_UI"].txt_objectif.t == "3"
+      and math.abs((gKids[1].ProgressBar.p or 0) - 0.667) < 1e-6 and gKids[2].txt_Questname.t == "OPEN THE STORE",
+      #gKids)
+check("...the guest's own local quest line is taken out, and the panel is shown", shown == 3
+      and gKids[1] ~= mineOld and gKids[2] ~= mineOld)
+Tut._onQuests({ n = "1", n1 = "PLACE SHELVES", o1 = "Shelves placed", p1 = "3", b1 = "3", c1 = "1.000" })
+Tut.tickGuest(41.5)
+check("a quest done on the host leaves the guest's list too", #gKids == 1 and #made == 2
+      and gKids[1]["Quest-Objectif_UI"].txt_progression.t == "3")
+Hud.find = savedFind
+UE.IsServer, UE.IsClient, UE.IsStandalone, UE.GetPawn, UE.GetGameMode = keep.server, keep.client, keep.sa, keep.pawn, keep.gm
+UE.GetAllPlayerControllers, UE.IsLocalController, Chan3.sendTo, Chan3.isReady = keep.pcs, keep.isLocal, keep.send, keep.ready
+UE.setText, UE.GetGameplayStatics, UE.staticFind, UE.load = keep.setText, keep.gs, keep.find, keep.load
+UE.findObject, UE.GetWorld, UE.GetPlayerController = keep.findObject, keep.world, keep.pc
+Tut.reset()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- a popup a guest's window made is closed after the host's own HUD is back --")
+local GI, Nat3, Chan4, HG3 = require("guestinput"), require("native"), require("rpcchan"), require("hostguard")
+HG3.reset()
+require("tutorials").reset()
+H.reset()
+UE.endFrame()
+local keep = { server = UE.IsServer, client = UE.IsClient, send = Chan4.sendTo, pc = UE.GetPlayerController }
+local orderHostPC = H.obj("Core_Player_Controller_C", { GetAddress = function() return 0xE000 end })
+UE.GetPlayerController = function() return orderHostPC end
+local WBLp = "/Script/UMG.Default__WidgetBlueprintLibrary"
+local keptWBL = H.staticObjects[WBLp]
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+local sent = {}
+Chan4.sendTo = function(pc, k, f) sent[#sent + 1] = { pc = pc, k = k, f = f } return true end
+local hudCls = H.obj("WidgetBlueprintGeneratedClass", { __isActor = false })
+local hostHud = H.obj("UI_Player_Interface_C", { lines = {} })
+hostHud.GetClass = function() return hudCls end
+local standIns = {}
+H.staticObjects[WBLp] = H.obj("WidgetBlueprintLibrary", { __isActor = false,
+    Create = function(_, world, cls)
+        if cls ~= hudCls then return nil end
+        local w = H.obj("UI_Player_Interface_C", { __isActor = false, lines = {} })
+        standIns[#standIns + 1] = w
+        return w
+    end })
+local gm = H.spawn("Core_Gamemode_C", { Money = 100, Experience = 5, ["UI Game Interface"] = hostHud })
+local guestPC = H.obj("Core_Player_Controller_C", { GetAddress = function() return 0xE100 end })
+local windows = 0
+Nat3._fake({
+    rt_version = function() return 2, "RewindNative (fake)" end,
+    rt_hook_return = function() return 0xD8 end,
+    rt_redirect_begin = function() windows = windows + 1 return 0 end,
+    rt_redirect_end = function() return 1 end,
+    rt_unhook_all = function() return 0 end,
+    rt_stats = function() return 4, 0xD8, 0, 0 end,
+    rt_read_ptr = function() return nil end,
+})
+local during = nil
+GI.asGuest(guestPC, function()
+    during = gm["UI Game Interface"]
+    -- The third shelf: Quest_PlaceShelves pops the Design Tool popup up; its
+    -- OK is "Popup close" -> Create Next Quest, whose Create UI adds the new
+    -- quest's line to whatever "UI Game Interface" is at that moment.
+    H.spawn("Popup_C", { Title = FText("DESIGN TOOL"), Description = FText("Use it."),
+        GetAddress = function() return 0xE200 end,
+        ["Clicked OK_Event"] = function(self)
+            local hud = gm["UI Game Interface"]
+            hud.lines[#hud.lines + 1] = "ACCESS THE COMPUTER"
+            self.__dead = true
+        end })
+end)
+check("inside the window the game had the stand-in HUD", during ~= nil and during ~= hostHud)
+check("the popup's OK ran after the host's HUD was back: the next quest's line is on the host's HUD",
+      #hostHud.lines == 1 and hostHud.lines[1] == "ACCESS THE COMPUTER" and #(during and during.lines or {}) == 0,
+      ("host %d line(s), stand-in %d"):format(#hostHud.lines, #(during and during.lines or {})))
+check("...the popup went to the guest whose window it was", sent[1] and sent[1].pc == guestPC and sent[1].k == "popup"
+      and sent[1].f.ti == "DESIGN TOOL")
+check("...and the game's HUD is the host's again", gm["UI Game Interface"] == hostHud)
+H.staticObjects[WBLp] = keptWBL
+UE.IsServer, UE.IsClient, Chan4.sendTo, UE.GetPlayerController = keep.server, keep.client, keep.send, keep.pc
+HG3.reset()
+require("tutorials").reset()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- a guest's office-computer order runs as that guest --")
+local Comp, Nat5, HG5 = require("computer"), require("native"), require("hostguard")
+HG5.reset()
+H.reset()
+UE.endFrame()
+local keep = { server = UE.IsServer, client = UE.IsClient, pc = UE.GetPlayerController, inst = Nat5.installRedirect }
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+local hostPC = H.obj("Core_Player_Controller_C", { GetAddress = function() return 0xF000 end })
+UE.GetPlayerController = function() return hostPC end
+local guestPC = H.obj("Core_Player_Controller_C", { GetAddress = function() return 0xF100 end })
+local hudCalls = {}
+local hostHud = H.obj("UI_Player_Interface_C", {
+    ["Change Money Value"] = function(_, d, v) hudCalls[#hudCalls + 1] = { d, v } end })
+local gm = H.spawn("Core_Gamemode_C", { Money = 5000, Experience = 0, ["UI Game Interface"] = hostHud })
+local windows = 0
+Nat5._fake({
+    rt_version = function() return 2, "RewindNative (fake)" end,
+    rt_hook_return = function() return 0xD8 end,
+    rt_redirect_begin = function() windows = windows + 1 return 0 end,
+    rt_redirect_end = function() return 1 end,
+    rt_unhook_all = function() return 0 end,
+    rt_stats = function() return 4, 0xD8, 0, 0 end,
+    rt_read_ptr = function() return nil end,
+})
+local as, hudDuring = "not run", nil
+Comp._asGuestOrPlain(guestPC, function(pc, price)
+    as = Nat5.playingAs()
+    hudDuring = gm["UI Game Interface"]
+    gm.Money = gm.Money - price                -- the screen's handler: Change Money
+end, guestPC, 1200)
+check("the order's handler runs inside that guest's window", as == guestPC and windows == 1 and hudDuring ~= hostHud,
+      ("%d window(s)"):format(windows))
+check("...the store's money moved and the host's HUD shows it", gm.Money == 3800 and hudCalls[1]
+      and hudCalls[1][1] == -1200 and hudCalls[1][2] == 3800, #hudCalls)
+Nat5.installRedirect = function() return false end
+as = "not run"
+Comp._asGuestOrPlain(guestPC, function() as = Nat5.playingAs() end)
+check("without the native redirect the order still runs, as before (no window)", as == nil and windows == 1)
+Nat5.installRedirect = keep.inst
+UE.IsServer, UE.IsClient, UE.GetPlayerController = keep.server, keep.client, keep.pc
+HG5.reset()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- a text sign, poster or shelf title edited on a guest's screen changes the store --")
+local SE, Chr, Chan6 = require("storeedits"), require("character"), require("rpcchan")
+SE.reset()
+H.reset()
+UE.endFrame()
+local keep = { server = UE.IsServer, client = UE.IsClient, sa = UE.IsStandalone, send = Chr.sendName,
+               to = Chan6.sendTo, pcs = UE.GetAllPlayerControllers, isLocal = UE.IsLocalController, fo = UE.findObject }
+UE.IsServer, UE.IsClient, UE.IsStandalone = function() return false end, function() return true end, function() return false end
+local names = {}
+Chr.sendName = function(prefix, s) names[#names + 1] = prefix .. s return true end
+local function at(x, y, z) return function() return { X = x, Y = y, Z = z } end end
+local byPath = {}
+local function actor(cls, x, y, z, fields)
+    local a = H.spawn(cls, fields or {})
+    a.K2_GetActorLocation = at(x, y, z)
+    byPath[UE.pathOf(a)] = a
+    return a
+end
+UE.findObject = function(p) return byPath[p] end
+local sign = actor("TextSign_C", 100, 200, 150, { ["UI Text Command"] = H.obj("UI_Skinmode_Command_TEXT_UI_C", { __isActor = false }),
+    ["User Text"] = FText("OPEN 24/7") })
+local function ctx(a) return { get = function() return a end } end
+SE._onCommit("text", ctx(sign))
+SE.tick(1)
+check("a guest's text-sign edit goes to the host with the sign's place and its text",
+      #names == 1 and names[1] == "RTSE:" .. SE._encode("text", { X = 100, Y = 200, Z = 150 }, "4f50454e2032342f37"), names[1])
+local closedSign = actor("TextSign_C", 0, 0, 0, { ["User Text"] = FText("LOADED") })
+SE._onCommit("text", ctx(closedSign))
+SE.tick(2)
+check("a commit with no editor open on this screen (a load) is not an edit", #names == 1)
+local poster = actor("PosterFrame_C", 300, 0, 180, { ["UI SKU Command"] = H.obj("UI_Skinmode_Command_SKU_UI_C", { __isActor = false }),
+    ["Specific SKU"] = 0 })
+SE._onCommit("random", ctx(poster))
+poster["Specific SKU"] = 4217                -- Apply picked one (@3762)
+SE.tick(3)
+check("a random poster sends the SKU the game picked", names[2] and names[2]:find("^RTSE:sku|300|0|180|4217$") ~= nil, names[2])
+local shelf = actor("Shelve_C", -50, 40, 0, { ["Shelve Title UI"] = H.obj("UI_Designer_ShelveTitleID_C", { __isActor = false }) })
+SE._onCommit("title", ctx(shelf), { get = function() return false end })
+SE.tick(4)
+check("a shelf title hidden in its editor is sent hidden", names[3] and names[3]:find("^RTSE:title|%-50|40|0|0$") ~= nil, names[3])
+
+-- The host: the same function on its own actor at that place, then every guest.
+H.reset()
+UE.endFrame()
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+local told = {}
+local g1 = H.obj("Core_Player_Controller_C", {})
+UE.GetAllPlayerControllers = function() return { g1 } end
+UE.IsLocalController = function() return false end
+Chan6.sendTo = function(pc, k, f) told[#told + 1] = { pc = pc, k = k, f = f } return true end
+local got = nil
+local hostSign = actor("TextSign_C", 102, 199, 151, { ["Commited Text UI"] = function(self, t) got = t:ToString() end })
+SE._onGuestEdit("pc", "text|100|200|150|4f50454e2032342f37")
+check("the host's sign at that place gets the guest's text through its own commit", got == "OPEN 24/7", got)
+check("...and every guest is told", #told == 1 and told[1].k == "sedit" and told[1].f.k == "text" and told[1].f.v == "4f50454e2032342f37")
+local applied = nil
+local far = actor("PosterFrame_C", 5000, 0, 0, { ["Apply Material based on SKU"] = function() applied = "far" end })
+SE._onGuestEdit("pc", "sku|300|0|180|4217")
+check("an edit with no such thing at that place changes nothing", applied == nil and #told == 1)
+SE._onGuestEdit("pc", "evil|1|2|3|00")
+check("an edit of an unknown kind is ignored", #told == 1)
+
+-- A guest told: the same on its copy, without sending it back.
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+names = {}
+local gPoster = actor("PosterFrame_C", 301, 1, 180, { ["Specific SKU"] = 0,
+    ["UI SKU Command"] = H.obj("UI_Skinmode_Command_SKU_UI_C", { __isActor = false }) })
+gPoster["Apply Material based on SKU"] = function(self)
+    -- the hook would fire here on the real game: an apply is not this screen's edit
+    SE._onCommit("sku", ctx(self))
+end
+local SS6 = require("skinsync")
+local keepExpect, expected = SS6.expect, {}
+SS6.expect = function(cls, a) expected[#expected + 1] = { cls = cls, a = a } return true end
+SE._onEdit({ k = "sku", x = "300", y = "0", z = "180", v = "4217" })
+SE.tick(10)
+check("a guest applies the host's poster edit on its copy", gPoster["Specific SKU"] == 4217)
+check("...and does not send it back to the host", #names == 0, #names)
+check("...and skinsync keeps that film there (not the host's older list)",
+      #expected == 1 and expected[1].cls == "PosterFrame_C" and expected[1].a == gPoster, #expected)
+SS6.expect = keepExpect
+
+-- SEEN in the game (3 Dec): a guest's design-tool click on a sign gave the
+-- materials list and never the text box - the sign's Init Mesh Flow begins
+-- with Cast<Core_Gamemode_C>(GetGameMode), null on a guest. Modelled so: the
+-- flow runs (its hook fires) and opens nothing; the skin flow opens the picker.
+do
+    local Hud6, GI6, Talk6 = require("hud"), require("guestinput"), require("talksync")
+    local keepFind, keepTalk = Hud6.find, Talk6.guestTalking
+    local quitShown = nil
+    local hudW = H.obj("UI_Player_Interface_C", { __isActor = false, ["In Skin UI"] = false,
+        ["Material UI"] = H.obj("UI_SkinMode_C", { __isActor = false,
+            ["Toggle Quit button"] = function(self, on) quitShown = on end }) })
+    Hud6.find = function() return hudW end
+    local removed = 0
+    local function editable(cls, x, uiName, uiCls, create, remove, extra)
+        local a = actor(cls, x, 0, 100, extra or {})
+        a[create] = function(self) self[uiName] = H.obj(uiCls, { __isActor = false }) end
+        a[remove] = function(self) self[uiName] = nil removed = removed + 1 end
+        return a
+    end
+    local gSign = editable("TextSign_C", 900, "UI Text Command", "UI_Skinmode_Command_TEXT_UI_C",
+                           "Create Text UI Interface", "Remove Text UI", { ["User Text"] = FText("SALE") })
+    local function click(a, kind, pickerOpens)
+        local before = SE.beforeTrace()
+        SE._onFlow(kind, ctx(a))                       -- Init Mesh Flow ran, and stopped at the cast
+        if pickerOpens then hudW["In Skin UI"] = true end
+        return SE.afterTrace(before)
+    end
+    check("a guest's design-tool click on a sign opens the sign's text box on the guest's screen",
+          click(gSign, "text", true) == true and UE.valid(gSign["UI Text Command"]) and SE.editing())
+    check("...with the picker's Quit button shown - the text box has the keyboard, so that is the guest's way out (seen)",
+          quitShown == true)
+    local reached = 0
+    Talk6.guestTalking = function() reached = reached + 1 return true end
+    GI6._onPress(3)
+    check("...the guest's keys are text while it is open, not presses for the host", reached == 0, reached)
+    SE.tick(20)
+    check("...it stays open while the guest's picker is up", UE.valid(gSign["UI Text Command"]) and removed == 0)
+    hudW["In Skin UI"] = false                         -- the picker quit: the HUD gave the input back
+    SE.tick(21)
+    check("...and is closed with the picker", gSign["UI Text Command"] == nil and removed == 1 and not SE.editing())
+    GI6._onPress(3)
+    check("...then the guest's presses go on as before", reached == 1, reached)
+    Talk6.guestTalking = keepTalk
+    hudW["In Skin UI"] = true                          -- already in the picker: the flow opens no editor
+    check("a click with the picker already up opens no editor (as the game's flow)",
+          click(gSign, "text", true) == false and gSign["UI Text Command"] == nil)
+    hudW["In Skin UI"] = false
+    check("no editor when no picker came up - the guest would have no way out of it",
+          click(gSign, "text", false) == false and gSign["UI Text Command"] == nil)
+    local hidden = editable("Shelve_C", 1200, "Shelve Title UI", "UI_Designer_ShelveTitleID_C",
+                            "Create Shelve Title Designer UI", "Remove Shelve Title Designer UI",
+                            { ["Shelve Title exist and Visible"] = false })
+    check("a shelf with its title hidden opens no title editor (@6532)",
+          click(hidden, "title", true) == false and hidden["Shelve Title UI"] == nil)
+    hudW["In Skin UI"] = false
+    -- A poster (SEEN): its Init Mesh Flow runs, but its Init Skin Flow is
+    -- empty (@7521) - no picker comes up, so no film editor is opened.
+    local gPoster2 = editable("PosterFrame_C", 1500, "UI SKU Command", "UI_Skinmode_Command_SKU_UI_C",
+                              "Create SKU Interface", "Remove SKU Interface", { ["Specific SKU"] = 3 })
+    check("a poster frame brings up no picker on a guest, so no film editor is opened (no way out of it)",
+          click(gPoster2, "sku", false) == false and gPoster2["UI SKU Command"] == nil)
+    hudW["In Skin UI"] = false
+    local shownTitle = editable("Shelve_C", 1800, "Shelve Title UI", "UI_Designer_ShelveTitleID_C",
+                                "Create Shelve Title Designer UI", "Remove Shelve Title Designer UI",
+                                { ["Shelve Title exist and Visible"] = true })
+    check("a shelf with its title shown opens the title editor (seen)",
+          click(shownTitle, "title", true) == true and UE.valid(shownTitle["Shelve Title UI"]))
+    SE.reset()
+    check("leaving the session closes an editor left open", shownTitle["Shelve Title UI"] == nil and not SE.editing())
+
+    -- The wiring: guestinput's picker trace (openSkinPicker) asks storeedits
+    -- before and after it. The pawn's trace, run under the stand-in, is where
+    -- the game calls the sign's Init Mesh Flow and the skin flow opens the picker.
+    hudW["In Skin UI"] = false
+    local wSign = editable("TextSign_C", 2100, "UI Text Command", "UI_Skinmode_Command_TEXT_UI_C",
+                           "Create Text UI Interface", "Remove Text UI", { ["User Text"] = FText("NEW") })
+    wSign.AC_MeshSkin = H.obj("AC_MeshSkin_C", { __isActor = false })
+    local wPawn = H.obj("Player_Character_C", { ["Current Tool in hand"] = 2, ["ref Object Look At"] = wSign,
+        ["Skin Tool Trace - Distance"] = 400 })
+    wPawn["Trace from Camera for Mesh Tool"] = function()
+        SE._onFlow("text", ctx(wSign))
+        hudW["In Skin UI"] = true
+    end
+    local GHud = GI6._hud                          -- the hud table guestinput holds (the smoke reloads modules)
+    local keepPawn, keepSFO, keepStand = UE.GetPawn, StaticFindObject, GHud.withStandInFor
+    UE.GetPawn = function() return wPawn end
+    StaticFindObject = function(path)
+        if type(path) == "string" and path:find(":Init Skin Flow", 1, true) then return H.obj("Function", { __isActor = false }) end
+        return keepSFO(path)
+    end
+    GHud.withStandInFor = function(_, fn) fn() return true end
+    byPath["/Script/Fake.TextSign_C"] = wSign:GetClass()     -- guestinput keeps the flow class by path
+    GI6._openSkinPicker()
+    check("a guest's design-tool click (guestinput's picker trace) opens the sign's editor through storeedits",
+          UE.valid(wSign["UI Text Command"]) and SE.editing())
+    UE.GetPawn, StaticFindObject, GHud.withStandInFor = keepPawn, keepSFO, keepStand
+    SE.reset()
+    Hud6.find = keepFind
+end
+Chr.sendName, Chan6.sendTo = keep.send, keep.to
+UE.IsServer, UE.IsClient, UE.IsStandalone = keep.server, keep.client, keep.sa
+UE.GetAllPlayerControllers, UE.IsLocalController, UE.findObject = keep.pcs, keep.isLocal, keep.fo
+SE.reset()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- the interface sounds a guest's action plays are not heard on the host --")
+local HG7 = require("hostguard")
+HG7.reset()
+H.reset()
+UE.endFrame()
+local keep = { server = UE.IsServer, fo = UE.findObject }
+UE.IsServer = function() return true end
+local t = 100
+HG7._setClock(function() return t end)
+local cue = H.obj("SoundCue", { __isActor = false, VolumeMultiplier = 0.3 })
+local wave = H.obj("SoundWave", { __isActor = false, Volume = 1.0 })
+local EDIT = "/Game/VideoStore/asset/sfx/interface/player/sfx_interface_player_editmode_Cue.sfx_interface_player_editmode_Cue"
+local FAIL = "/Engine/EditorSounds/Notifications/CompileFailed.CompileFailed"
+UE.findObject = function(p) if p == EDIT then return cue elseif p == FAIL then return wave end return nil end
+local during = nil
+HG7.wrap(H.obj("PlayerController", {}), function() during = { cue.VolumeMultiplier, wave.Volume } end)
+check("inside a guest's window the tool-switch cue and the failure sound are silent",
+      during and during[1] == 0.0 and during[2] == 0.0)
+check("...and stay silent just after it, while the sound plays", cue.VolumeMultiplier == 0.0 and wave.Volume == 0.0)
+t = 100.5
+HG7.wrap(H.obj("PlayerController", {}), function() end)    -- another window: still the first volumes kept
+t = 101.0
+HG7.tickHost(t)
+check("a second window keeps them silent a little longer", cue.VolumeMultiplier == 0.0)
+t = 101.8
+HG7.tickHost(t)
+check("then each gets back exactly the volume it had", cue.VolumeMultiplier == 0.3 and wave.Volume == 1.0
+      and next(HG7._muted()) == nil, ("%s %s"):format(tostring(cue.VolumeMultiplier), tostring(wave.Volume)))
+HG7.wrap(H.obj("PlayerController", {}), function() end)
+HG7.reset()
+check("leaving the session puts them back at once", cue.VolumeMultiplier == 0.3 and wave.Volume == 1.0)
+HG7._setClock(nil)
+UE.IsServer, UE.findObject = keep.server, keep.fo
+HG7.reset()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- an achievement a guest's own action earns is the guest's too --")
+local Ach, Nat8, Chan8 = require("achievements"), require("native"), require("rpcchan")
+local keep = { server = UE.IsServer, client = UE.IsClient, playing = Nat8.playingAs, send = Chan8.sendTo, sf = UE.staticFind }
+local sent = {}
+Chan8.sendTo = function(pc, k, f) sent[#sent + 1] = { pc = pc, k = k, f = f } return true end
+local guest = H.obj("PlayerController", {})
+local function p(v) return { get = function() return v end } end
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+Nat8.playingAs = function() return nil end
+Ach._forward("unlock", p(17))
+check("the host's own achievement is not sent anywhere", #sent == 0)
+Nat8.playingAs = function() return guest end
+Ach._forward("unlock", p(17))
+Ach._forward("stat", p(6), p(3))
+check("one earned inside a guest's window goes to that guest", #sent == 2 and sent[1].pc == guest and sent[1].k == "ach"
+      and sent[1].f.k == "unlock" and sent[1].f.a == "17" and sent[2].f.k == "stat" and sent[2].f.b == "3")
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+local calls = {}
+local lib = H.obj("Achievement_C", { __isActor = false,
+    ["Unlock Steam Achievement"] = function(_, a) calls[#calls + 1] = "unlock " .. a end,
+    ["Increase Progress Of Steam Stats"] = function(_, a, b) calls[#calls + 1] = ("stat %d +%d"):format(a, b) end })
+UE.staticFind = function(path) if path:find("Default__Achievement_C", 1, true) then return lib end return nil end
+Ach._onAch(sent[1].f)
+Ach._onAch(sent[2].f)
+check("the guest's own game runs the same library call, for its own Steam", calls[1] == "unlock 17" and calls[2] == "stat 6 +3",
+      table.concat(calls, ", "))
+Ach._onAch({ k = "clear", a = "1" })
+check("anything but an unlock or progress is refused", #calls == 2)
+UE.IsServer, UE.IsClient, Nat8.playingAs, Chan8.sendTo, UE.staticFind = keep.server, keep.client, keep.playing, keep.send, keep.sf
+end
+
+do
+print("\n-- three players: two guests at two machines at once, a third player refused at a taken one --")
+local Mach9, Nat9, Chan9 = require("machines"), require("native"), require("rpcchan")
+Mach9.reset()
+H.reset()
+UE.endFrame()
+local keep = { server = UE.IsServer, client = UE.IsClient, pc = UE.GetPlayerController, pawn = UE.GetPawn,
+               fa = UE.findAll, send = Chan9.sendTo }
+UE.IsServer, UE.IsClient = function() return true end, function() return false end
+local hostPawn = H.obj("Player_Character_C", { ["Current Tool in hand"] = 1, GetAddress = function() return 0x1A0 end })
+local hostPC = H.obj("Core_Player_Controller_C", { Pawn = hostPawn, GetAddress = function() return 0x1A1 end })
+UE.GetPlayerController, UE.GetPawn = function() return hostPC end, function() return hostPawn end
+local told = {}
+Chan9.sendTo = function(pc, k, f) told[#told + 1] = { pc = pc, k = k, f = f } return true end
+local function machine(cls, x, playingAs)
+    local tin = H.obj("TimelineComponent", { __isActor = false, IsPlaying = function() return false end, Stop = function() end })
+    local m = H.obj(cls, { ["In Machine Mode"] = false, ["Player is currently moving"] = false,
+        ["Hide Cursor Interface while Using"] = false,
+        ["Timeline Moving player to the SlushMachine"] = tin, ["Timeline Moving player out of SlushMachine"] = tin,
+        K2_GetActorLocation = function() return { X = x, Y = 0, Z = 90 } end })
+    m["Toggle Machine"] = function(self, on)
+        self["In Machine Mode"] = on
+        self.user = Nat9.playingAs()
+    end
+    m["Timeline Moving player to the SlushMachine__FinishedFunc"] = function() end
+    m["Timeline Moving player out of SlushMachine__FinishedFunc"] = function(self) self["In Machine Mode"] = false end
+    return m
+end
+local desk, popcorn = machine("Return_C", 900), machine("PopcornMachine_C", 2500)
+Mach9._forgetPlaces()
+UE.findAll = function(short)
+    if short == "MachineActor_C" then return { desk, popcorn } end
+    return keep.fa(short)
+end
+local function guest(addr)
+    local pawn = H.obj("Player_Character_C", { GetAddress = function() return addr + 1 end })
+    return H.obj("Core_Player_Controller_C", { Pawn = pawn, GetAddress = function() return addr end }), pawn
+end
+local gA, pA = guest(0x2A0)
+local gB, pB = guest(0x3A0)
+Nat9._fake({
+    rt_version = function() return 2, "RewindNative (fake)" end,
+    rt_hook_return = function() return 0xD8 end,
+    rt_redirect_begin = function() return 0 end,
+    rt_redirect_end = function() return 1 end,
+    rt_unhook_all = function() return 0 end,
+    rt_stats = function() return 4, 0xD8, 0, 0 end,
+    rt_read_ptr = function() return nil end,
+})
+local sit = UE.rotArg({ Pitch = 1, Yaw = 0, Roll = 0 })
+Mach9.onGuest(gA, pA, "machine", { X = 900, Y = 0, Z = 90 }, sit)
+Mach9.onGuest(gB, pB, "machine", { X = 2500, Y = 0, Z = 90 }, sit)
+local seated = Mach9._seated()
+check("two guests sit at two different machines at the same time, each as itself",
+      desk["In Machine Mode"] and popcorn["In Machine Mode"] and desk.user == gA and popcorn.user == gB
+      and seated[gA:GetFullName()] ~= nil and seated[gB:GetFullName()] ~= nil)
+-- A third player (guest B again, getting up and walking to the desk A has).
+Mach9.onGuest(gB, pB, "machine", { X = 900, Y = 0, Z = 90 }, sit)
+check("a guest at a machine another guest has is refused, and the first keeps it",
+      desk.user == gA and seated[gA:GetFullName()] ~= nil and seated[gB:GetFullName()] == nil)
+check("...and is told, once", #told == 1 and told[1].pc == gB and told[1].k == "hosterr"
+      and told[1].f.t == "Somebody else is using this machine.", #told)
+Mach9.onGuest(gB, pB, "machine", { X = 900, Y = 0, Z = 90 }, sit)
+check("...not again every few seconds", #told == 1)
+UE.IsServer, UE.IsClient, UE.GetPlayerController, UE.GetPawn = keep.server, keep.client, keep.pc, keep.pawn
+UE.findAll, Chan9.sendTo = keep.fa, keep.send
+Mach9.reset()
+Mach9._forgetPlaces()
+H.reset()
+UE.endFrame()
+end
+
+do
+print("\n-- the host's pause menu does not freeze the guests' store (patch 04, F16) --")
+local PM = require("pausemenu")
+PM.reset()
+local saved = { UE.IsServer, UE.GetAllPlayerControllers, UE.IsLocalController, UE.GetGameplayStatics, UE.GetWorld, UE.findAll }
+local paused = true
+local gs = H.obj("GameplayStatics", { IsGamePaused = function() return paused end,
+    SetGamePaused = function(_, w, v) paused = v end })
+local host, guest = H.obj("PlayerController", {}), H.obj("PlayerController", {})
+local players = { host, guest }
+UE.IsServer = function() return true end
+UE.GetAllPlayerControllers = function() return players end
+UE.IsLocalController = function(pc) return pc == host end
+UE.GetGameplayStatics = function() return gs end
+UE.GetWorld = function() return H.obj("World", {}) end
+local menus = {}
+UE.findAll = function(short) if short == "UI_ESC-Menu_C" then return menus end return saved[6](short) end
+local t = 1000
+local built = PM._queue()
+built[#built + 1] = H.obj("UI_ESC-Menu_C", { __isActor = false })
+PM.tick(t)
+check("with a guest connected, the host's pause menu leaves the store running", paused == false)
+players, paused = { host }, true
+built = PM._queue()
+built[#built + 1] = H.obj("UI_ESC-Menu_C", { __isActor = false })
+t = t + 2
+PM.tick(t)
+check("alone, the host's pause menu still pauses", paused == true)
+-- A guest joins while that menu is still open: the next check (1 s) unpauses.
+menus = { H.obj("UI_ESC-Menu_C", { __isActor = false, IsInViewport = function() return true end }) }
+players = { host, guest }
+t = t + 2
+PM.tick(t)
+check("a guest who joins while the host's menu is open is not left frozen", paused == false)
+-- A failed save pauses with no pause menu up (UI_Saving "Save Failed" @153):
+-- that waits for its OK, as in the game.
+menus, paused = {}, true
+t = t + 2
+PM.tick(t)
+check("a pause with no pause menu on screen (a failed save) is left to the game", paused == true)
+-- The "Back to the store" button switched off: the store still keeps running.
+PM.init({ PauseMenuBackToStore = false })
+paused = true
+built = PM._queue()
+built[#built + 1] = H.obj("UI_ESC-Menu_C", { __isActor = false })
+t = t + 2
+PM.tick(t)
+check("with the pause-menu button switched off, the guests' store still keeps running", paused == false)
+PM.init({})
+PM.reset()
+UE.IsServer, UE.GetAllPlayerControllers, UE.IsLocalController, UE.GetGameplayStatics, UE.GetWorld, UE.findAll =
+    saved[1], saved[2], saved[3], saved[4], saved[5], saved[6]
+end
+
+do
+print("\n-- the popcorn level: the host's, with every player's changes added (F19) --")
+local Conc, GI = require("concessions"), require("guestinput")
+Conc.reset()
+local keep = { server = UE.IsServer, client = UE.IsClient, fa = UE.findAll, act = Chan.sendAction, mach = GI.machine }
+local function popcorn(level)
+    local m = H.obj("PopcornMachine_C", { ["Popcorn Fullness Normalize"] = level,
+        K2_GetActorLocation = function() return { X = 1941, Y = -1426, Z = 90 } end,
+        ["Update Popcorn Fillness"] = function(self, d) self["Popcorn Fullness Normalize"] = self["Popcorn Fullness Normalize"] + d end })
+    m.GetFName = function() return FName("PopcornMachine_C_1") end
+    return m
+end
+local hostM, guestM = popcorn(0.5), popcorn(0.5)
+local onHost = true
+UE.findAll = function(short)
+    if short == "PopcornMachine_C" then return { onHost and hostM or guestM } end
+    return keep.fa(short)
+end
+local function host() onHost = true UE.IsServer, UE.IsClient = function() return true end, function() return false end end
+local function guest() onHost = false UE.IsServer, UE.IsClient = function() return false end, function() return true end end
+local at = { X = 1941, Y = -1426, Z = 90 }
+local sends = {}
+Chan.sendAction = function(code, loc, rot) sends[#sends + 1] = { code = code, loc = loc, rot = rot } return 1 end
+GI.machine = function() return { at = at, obj = guestM, name = "PopcornMachine_C" } end
+local function level(m) return m["Popcorn Fullness Normalize"] end
+local function toHost()
+    host()
+    for _, a in ipairs(sends) do Conc.onGuest(H.obj("PlayerController", {}), nil, "concDelta", a.loc, a.rot) end
+    sends = {}
+end
+local t = 100
+guest()
+Conc.tickGuest(t)                                  -- sits down at 0.5
+guestM["Popcorn Fullness Normalize"] = 0.8         -- pours
+t = t + 0.5
+Conc.tickGuest(t)
+toHost()
+check("a guest's pour is added to the host's level (0.5 + 0.3)", math.abs(level(hostM) - 0.8) < 0.002, level(hostM))
+hostM["Popcorn Fullness Normalize"] = 0.6          -- the host scoops two cups
+guest()
+guestM["Popcorn Fullness Normalize"] = 0.9         -- the guest pours a little more
+t = t + 0.5
+Conc.tickGuest(t)
+toHost()
+check("the host's own scoop is kept: the guest's +0.1 makes 0.7, not 0.9", math.abs(level(hostM) - 0.7) < 0.002, level(hostM))
+-- The host's level reaches the guest mid-pour: the guest's screen stays as it is.
+guest()
+Conc._onConc({ n = "1", m1 = "PopcornMachine_C_1", v1 = "0.700", k = "0", h = "0" })
+check("mid-pour the guest keeps its own screen", math.abs(level(guestM) - 0.9) < 0.002, level(guestM))
+-- A quiet second later the host's level is taken, and counted from.
+t = t + 1.5
+Conc.tickGuest(t)
+Conc._onConc({ n = "1", m1 = "PopcornMachine_C_1", v1 = "0.700", k = "0", h = "0" })
+check("after a quiet second the guest takes the host's level (0.7)", math.abs(level(guestM) - 0.7) < 0.002, level(guestM))
+t = t + 0.5
+Conc.tickGuest(t)
+check("...and taking it is not reported back as a change of its own", #sends == 0, #sends)
+-- Two guests at once: each one's change adds up on the host.
+host()
+local pc = H.obj("PlayerController", {})
+Conc.onGuest(pc, nil, "concDelta", at, { Pitch = 0, Yaw = 100 - 20, Roll = 0 })     -- one scoops 0.2
+Conc.onGuest(pc, nil, "concDelta", at, { Pitch = 0, Yaw = 100 + 10, Roll = 0 })     -- the other pours 0.1
+check("two players' changes add up on the host (0.7 - 0.2 + 0.1)", math.abs(level(hostM) - 0.6) < 0.002, level(hostM))
+Conc.onGuest(pc, nil, "concDelta", at, { Pitch = 0, Yaw = 100 + 90, Roll = 0 })
+check("the host keeps the level within the machine (clamped at full)", math.abs(level(hostM) - 1.0) < 0.002, level(hostM))
+-- A rotator that arrives as -170 (the wire's -180..180) is still +0.9.
+hostM["Popcorn Fullness Normalize"] = 0.05
+Conc.onGuest(pc, nil, "concDelta", at, { Pitch = 0, Yaw = 190 - 360, Roll = 0 })
+check("a change sent above 180 degrees and read back negative is still the same change",
+      math.abs(level(hostM) - 0.95) < 0.002, level(hostM))
+UE.IsServer, UE.IsClient, UE.findAll, Chan.sendAction, GI.machine = keep.server, keep.client, keep.fa, keep.act, keep.mach
+Conc.reset()
+end
+
+do
+print("\n-- tapes in a guest's hands when the host saves: saved loose, not rented out (F17) --")
+local SC, HG = require("savecarry"), require("hostguard")
+SC.reset()
+local keep = { server = UE.IsServer, sa = UE.IsStandalone, pcs = UE.GetAllPlayerControllers, loc = UE.IsLocalController,
+               sf = UE.staticFind, fo = UE.findObject, clock = os.clock }
+local t = 500
+os.clock = function() return t end
+local cart = H.obj("Class", { __isActor = false })
+UE.staticFind = function(path)
+    if path == "/Game/VideoStore/asset/prop/vhs/Cartridge_Base.Cartridge_Base_C" then return cart end
+    return keep.sf(path)
+end
+local byPath = {}
+local n = 0
+local function obj(cls, props)
+    n = n + 1
+    local o = H.obj(cls, props)
+    local path = "/Game/Store.Store:" .. cls .. "_" .. n
+    o.GetFullName = function() return cls .. " " .. path end
+    o.GetPathName = function() return path end
+    byPath[path] = o
+    return o
+end
+UE.findObject = function(path) return byPath[path] or keep.fo(path) end
+local guestPawn = obj("Player_Character_C", {})
+local hostPawn = obj("Player_Character_C", {})
+local function tape(parent)
+    return obj("videotape_C", { ["Currently in Hand"] = true, ["Simulated Physics"] = false,
+        IsA = function(_, c) return c == cart end, GetAttachParentActor = function(self) return self.parent end, parent = parent })
+end
+local held, s1, s2 = tape(guestPawn), tape(guestPawn), tape(guestPawn)
+local hostHeld = tape(hostPawn)
+local function arr(items) return { ForEach = function(_, fn) for i, v in ipairs(items) do fn(i, { get = function() return v end }) end end } end
+guestPawn["Object Hold"], guestPawn["Objects Inventory"] = held, arr({ s1, s2 })
+hostPawn["Object Hold"] = hostHeld
+local hostPC = obj("PlayerController", { Pawn = hostPawn })
+local guestPC = obj("PlayerController", { Pawn = guestPawn })
+UE.IsServer, UE.IsStandalone = function() return true end, function() return false end
+UE.GetAllPlayerControllers = function() return { hostPC, guestPC } end
+UE.IsLocalController = function(pc) return pc == hostPC end
+-- The cartridge step reads the two values (Cartridge_Base Save @4258, @4386).
+local function saved(tp) return { hand = tp["Currently in Hand"], phys = tp["Simulated Physics"] } end
+-- Through the game's own save steps: the two Blueprint hooks.
+local P = SC._paths
+H.staticObjects[P.open] = H.obj("Function", { __isActor = false })
+H.staticObjects[P.close] = H.obj("Function", { __isActor = false })
+SC.tick(t)
+check("the host's save steps are watched (Weather opens, Console Base closes)", H.hooks[P.open] ~= nil and H.hooks[P.close] ~= nil)
+if H.hooks[P.open] then H.hooks[P.open](nil) end
+local rec = { saved(held), saved(s1), saved(s2) }
+check("while the host saves, the 3 tapes a guest carries are written as not in hand, falling (no rent storage on load)",
+      rec[1].hand == false and rec[1].phys == true and rec[2].hand == false and rec[3].phys == true)
+check("the host's own tape is saved as the game always did", hostHeld["Currently in Hand"] == true
+      and hostHeld["Simulated Physics"] == false)
+-- A tape the guest picks up while the save runs: the game's Pickup sets it in hand.
+local late = tape(guestPawn)
+guestPawn["Object Hold"] = late
+HG.wrap(guestPC, function() late["Currently in Hand"] = true end)
+check("a tape picked up in a guest window mid-save is written loose too", late["Currently in Hand"] == false
+      and late["Simulated Physics"] == true)
+guestPawn["Object Hold"] = held
+-- One tape thrown meanwhile: the game set it, it is left alone.
+s2.parent = nil
+s2["Simulated Physics"] = true
+-- One shelved meanwhile: the shelf writes only Currently in Hand (false).
+local shelf = obj("Shelve_C", {})
+s1.parent = shelf
+s1["Currently in Hand"] = false
+t = t + 0.1
+SC.tick(t)
+check("a tape the guest shelves mid-save gets its physics back at once (it would fall off the shelf on load)",
+      s1["Simulated Physics"] == false and s1["Currently in Hand"] == false)
+if H.hooks[P.close] then H.hooks[P.close](nil) end
+check("once the save is written, the tapes still in the guest's hands are in hand again, as they were",
+      held["Currently in Hand"] == true and held["Simulated Physics"] == false and SC._open() == nil)
+check("...the shelved one stays as the shelf left it", s1["Currently in Hand"] == false and s1["Simulated Physics"] == false)
+check("...and one thrown during the save is left as the game set it", s2["Simulated Physics"] == true
+      and s2["Currently in Hand"] == false)
+-- A save that never reaches its last step: undone after 15 s.
+s2.parent, s1.parent, s1["Currently in Hand"] = guestPawn, guestPawn, true
+SC._onOpen()
+t = t + 16
+SC.tick(t)
+check("a save that never finished is undone after 15 s", SC._open() == nil and s1["Currently in Hand"] == true)
+-- Alone (no guest): nothing to do.
+UE.GetAllPlayerControllers = function() return { hostPC } end
+SC._onOpen()
+check("alone, the save is the game's own", hostHeld["Currently in Hand"] == true)
+SC._restore("test")
+UE.IsServer, UE.IsStandalone, UE.GetAllPlayerControllers, UE.IsLocalController = keep.server, keep.sa, keep.pcs, keep.loc
+UE.staticFind, UE.findObject, os.clock = keep.sf, keep.fo, keep.clock
+H.staticObjects[P.open], H.staticObjects[P.close], H.hooks[P.open], H.hooks[P.close] = nil, nil, nil, nil
+SC.reset()
+end
+
+do
+print("\n-- the host's day is over: no orders, hires or claims from a guest until the new day (F22) --")
+local GI, Nat, UIMx, Stf, Calx, Rep, Comp = require("guestinput"), require("native"), require("uimachines"),
+    require("staffbook"), require("calendar"), require("repairs"), require("computer")
+local keep = { gm = UE.GetGameMode, ir = Nat.installRedirect, send = Chan.sendTo, server = UE.IsServer,
+               u = UIMx.onGuest, s = Stf.onGuest, c = Calx.onGuest, r = Rep.onGuest }
+local summaryUp = true
+local gm = H.obj("Core_Gamemode_C", { ["End of Day Interface"] = H.obj("UI_EndOfTheDay_C", { __isActor = false,
+    IsInViewport = function() return summaryUp end }) })
+UE.GetGameMode = function() return gm end
+Nat.installRedirect = function() return true end
+UE.IsServer = function() return true end
+local told, ran = {}, {}
+Chan.sendTo = function(pc, k, f) told[#told + 1] = { k = k, f = f } return true end
+UIMx.onGuest = function() ran[#ran + 1] = "uim" end
+Stf.onGuest = function() ran[#ran + 1] = "staff" end
+Calx.onGuest = function() ran[#ran + 1] = "cal" end
+Rep.onGuest = function() ran[#ran + 1] = "repair" end
+local pawn = H.obj("Player_Character_C", {})
+local pc = H.obj("PlayerController", { Pawn = pawn })
+local loc, rot = { X = 1, Y = 1, Z = 1 }, { Pitch = 0, Yaw = 0, Roll = 0 }
+for _, code in ipairs({ 21, 22, 23 }) do GI._replay(pc, code, loc, rot) end
+check("with the host's summary up, a guest's catalogue order, hire and calendar claim are not run",
+      #ran == 0, table.concat(ran, ","))
+check("...and each guest is told once, on that module's own reply (its wait clears)",
+      #told == 3 and told[1].k == "uimres" and told[2].k == "stfres" and told[3].k == "calres"
+      and told[1].f.ok == "0" and told[1].f.t:find("day is over", 1, true) ~= nil, #told)
+GI._replay(pc, 24, loc, rot)
+check("a repair the guest's own desk already finished is still answered", ran[1] == "repair", table.concat(ran, ","))
+told = {}
+Comp.onGuest(pc, { X = 1, Y = 4121823, Z = 2 }, { Pitch = 77, Yaw = 0, Roll = 0 })
+check("an office-computer order is refused the same way", #told == 1 and told[1].k == "cres" and told[1].f.ok == "0"
+      and told[1].f.t:find("day is over", 1, true) ~= nil, #told)
+summaryUp, ran, told = false, {}, {}
+GI._replay(pc, 21, loc, rot)
+check("once the new day starts, a guest's order runs again", ran[1] == "uim" and #told == 0, table.concat(ran, ","))
+UE.GetGameMode, Nat.installRedirect, Chan.sendTo, UE.IsServer = keep.gm, keep.ir, keep.send, keep.server
+UIMx.onGuest, Stf.onGuest, Calx.onGuest, Rep.onGuest = keep.u, keep.s, keep.c, keep.r
+end
+
+do
+print("\n-- a forwarded popup loses the key the guest's controller had none for, also in rich text (seen in the game) --")
+local Tut = require("tutorials")
+local p = H.obj("Popup_C", { Title = FText("DESIGN TOOL"),
+    Description = FText("Use your <name>Design Tool</> (<number>None</>) to change the look of the walls, the floor, and the ceiling."),
+    ["OK Button Visible"] = true })
+local f = Tut.popupFields(p)
+check("the game's own \"(<number>None</>)\" is taken out of the guest's popup",
+      f.de == "Use your <name>Design Tool</> to change the look of the walls, the floor, and the ceiling.", f.de)
+end
+
+do
+print("\n-- carrying: a tape the guest's own game picked up but the host left on the floor is not left flagged in hand --")
+local CS = require("carrysync")
+local hand = H.obj("SceneComponent", { __isActor = false })
+local moved = nil
+local tape = H.obj("videotape_C", { ["Currently in Hand"] = true, ["Simulated Physics"] = false,
+    ReplicatedMovement = { Location = { X = 2461, Y = -2724, Z = -29 }, Rotation = { Pitch = 0, Yaw = 90, Roll = 0 } },
+    K2_GetActorLocation = function() return { X = 2442, Y = -2681, Z = 150 } end,
+    K2_DetachFromActor = function(self) self.detached = true end,
+    K2_SetActorLocationAndRotation = function(_, at) moved = at end })
+local ok = CS._restore(tape, { comp = nil }, { comp = hand, root = H.obj("SceneComponent", { __isActor = false }) })
+check("put back on the floor where the host has it, and no longer \"Currently in Hand\" here (seen in the game)",
+      ok == true and tape.detached == true and moved ~= nil and moved.X == 2461 and tape["Currently in Hand"] == false,
+      ("ok %s, detached %s, in hand %s"):format(tostring(ok), tostring(tape.detached), tostring(tape["Currently in Hand"])))
+check("... and its physics flag is the game's own (not written)", tape["Simulated Physics"] == false)
+end
 
 -- --------------------------------------------------------------- verdict --
 

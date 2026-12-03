@@ -473,8 +473,10 @@ local function money()
     return tonumber(UE.TryGet(gm, "Money"))
 end
 
-local function reply(pc, ok, text)
-    Chan.sendTo(pc, "cres", { ok = ok and "1" or "0", t = text or "" })
+local function reply(pc, ok, text, quiet)
+    -- quiet: the game's own line already reached the guest (guesterrors.lua);
+    -- this only clears its waiting state - one notice per refusal (F18).
+    Chan.sendTo(pc, "cres", { ok = ok and "1" or "0", t = quiet and "" or (text or ""), q = quiet and "1" or nil })
     if ok then stats.bought = stats.bought + 1 else stats.refused = stats.refused + 1 end
 end
 
@@ -544,6 +546,26 @@ local function answerSearch(pc, sku, q)
     Chan.sendTo(pc, "csku", answer)
 end
 
+--- What the market offers, as one string: a free order (the first day's
+--- bundles cost $0 - seen in the game) moves no money, so "it went through"
+--- is the offer changing instead.
+local function offerOf(m)
+    local parts = {}
+    for _, name in ipairs({ "Marketplace Movie of the Day", "Marketplace Movie Bundles of the Day" }) do
+        local arr = field(m, name)
+        local n = 0
+        pcall(function() n = arr:GetArrayNum() end)
+        parts[#parts + 1] = tostring(n)
+        eachOf(arr, function(_, e)
+            local count = 0
+            pcall(function() count = field(e, BUNDLE.movies):GetArrayNum() end)
+            parts[#parts + 1] = table.concat({ tostring(skuOf(e)), tostring(tonumber(field(e, BUNDLE.price))),
+                tostring(count) }, ",")
+        end)
+    end
+    return table.concat(parts, ";")
+end
+
 local function order(pc, kind, a, b)
     local w, m = screen(), market()
     if not (w and m) then return reply(pc, false, "The office computer is not ready on the host.") end
@@ -551,6 +573,8 @@ local function order(pc, kind, a, b)
     if not before then return reply(pc, false, "The host's store is not ready.") end
 
     local price, ran = nil, false
+    local spoke0 = require("guesterrors").spoken(pc)
+    local offer0 = offerOf(m)
     if kind == KIND.MOVIE then
         local want, rarity = math.floor(a + 0.5), math.floor(b + 0.5)
         local found = nil
@@ -608,14 +632,42 @@ local function order(pc, kind, a, b)
     local page = tonumber(UE.TryGet(w, "Current Widget Switcher"))
     if page == 2 then pcall(function() w["Generate Market Page"](w) end)
     elseif page == 3 then pcall(function() w["Generate New Released Page"](w) end) end
-    if ran and after and after < before then
+    local free = price == 0 and offerOf(m) ~= offer0
+    if ran and after and (after < before or free) then
         Log.info("office computer: a guest ordered for %d (store money %d -> %d)", price, before, after)
         reply(pc, true, "Ordered. It is on its way to the store.")
     else
-        -- The handler's own reasons go to the host's screen (no room at the
-        -- delivery spot, mostly). Say what can be said here.
-        reply(pc, false, "The order did not go through - is the delivery spot blocked?")
+        -- The handler's own reason (no room at the delivery spot, not enough
+        -- money - @17919/@18062...) went to the guest from the window
+        -- (guesterrors.lua); without a window, or if it said nothing, say
+        -- what can be said here.
+        reply(pc, false, "The order did not go through - is the delivery spot blocked?",
+              require("guesterrors").spoken(pc) > spoke0)
     end
+end
+
+--- The host's screen handlers run as this guest (guestinput.lua's window):
+--- the game's own refusals ("no room at the delivery spot") reach the guest
+--- (guesterrors.lua) instead of the host's screen, and the money still
+--- moves on the host's GameMode - the window copies the change to the host's
+--- HUD. Read off the handlers (bp full-20261203 UI_ScreenComputer_Widget):
+--- the only player-0 reads are GetPlayerPawn(0) handed to a new-release
+--- box's "Store the Object" (@22708, @24242), which only takes the box out
+--- of that pawn's hands - it was never in them - and Steam achievement 17
+--- (@17850) is the local Steam user's, the host's, either way. Without the
+--- native redirect there is no window: the handler runs as before.
+local function asGuestOrPlain(pc, fn, ...)
+    local args = table.pack(...)
+    local ran = false
+    local function run() ran = true return fn(table.unpack(args, 1, args.n)) end
+    if require("native").installRedirect() then
+        local ok, _, err = require("guestinput").asGuest(pc, run)
+        if ran then
+            if not ok then Log.warn("office computer: a guest's order failed on the host: %s", tostring(err)) end
+            return
+        end
+    end
+    run()
 end
 
 --- Host: guest action 13. loc.X = what (KIND), loc.Y / loc.Z = which; rot.Pitch
@@ -639,11 +691,15 @@ function Computer.onGuest(pc, loc, rot)
     asked[pc:GetFullName()] = now      -- whoever orders is at a computer
     if kind == KIND.SEARCH then
         stats.searches = stats.searches + 1
-        Safety.guard(OP_HOST, answerSearch, pc, math.floor((loc.Y or 0) + 0.5), q)
+        Safety.guard(OP_HOST, asGuestOrPlain, pc, answerSearch, pc, math.floor((loc.Y or 0) + 0.5), q)
         return
     end
+    -- The host's end-of-day summary is up: no orders between days, for the
+    -- host or a guest (F22). The pages and the search still answer.
+    local GI = require("guestinput")
+    if GI.dayIsOver() then return reply(pc, false, GI.DAY_OVER) end
     stats.orders = stats.orders + 1
-    Safety.guard(OP_HOST, order, pc, kind, loc.Y or 0, loc.Z or 0)
+    Safety.guard(OP_HOST, asGuestOrPlain, pc, order, pc, kind, loc.Y or 0, loc.Z or 0)
     -- Everyone at a computer now sees the market without it (a seated guest
     -- asks every REQUEST_EVERY seconds).
     for _, other in ipairs(UE.GetAllPlayerControllers() or {}) do
@@ -1093,6 +1149,7 @@ end
 local function onResult(fields)
     if not UE.IsClient() then return end
     pending = nil
+    if fields.q == "1" then return end   -- the host's game said why (hosterr)
     local Hud = require("hud")
     Hud.notice(fields.t ~= "" and fields.t or (fields.ok == "1" and "Ordered." or "The order did not go through."),
                fields.ok ~= "1", 3)
@@ -1158,6 +1215,9 @@ function Computer.tickGuest(now)
         end
     end
 end
+
+Computer._asGuestOrPlain = asGuestOrPlain     -- tests
+Computer._onResult = onResult     -- tests
 
 function Computer.report()
     return { ("Office computer: pages sent %d, orders %d (%d bought, %d refused), searches %d (%d found);"

@@ -1118,3 +1118,72 @@ recorded both games every frame through Blueprint hooks only (dev bridge, %TEMP%
 - Still open: 2/19 change notes not taken on the host; the 50 cm drop into the bag; the last batch
   (02:05) not re-run in a checkout - no customers came while the user was away (guest at the entrance,
   no way to walk it from the bridge without a transform write).
+
+### 1.9.6 host-leak fixes, offline (2026-12-03)
+The user was playing with a friend: no game launch, deploy, hot-reload or bridge use. Proven here = the
+mod's own smoke checks (Check-Mod exit 0); everything else waits for the in-game run.
+- New modules: hostguard.lua (one wrap around every guest window: widgets, cursor, input mode, view
+  target, pause, edit-mode effect put back; 2D sounds muted for 1.2 s), tutorials.lua (a guest-caused
+  popup goes to that guest; quest list to guests), remotefx.lua (another pawn's Head Flashlight and
+  vfx_Rain/vfx_Snow off on each copy - the prime suspect for the machine screen effect, decomp only),
+  storeedits.lua (text sign / poster / shelf title edited on the guest, applied on the host),
+  achievements.lua (the guest's Steam too), savecarry.lua (F17: guest-held tapes saved InHand=false,
+  physics on, between the Weather and Console Base save steps), guesterrors.lua (patch 02).
+- Changed: computer orders in a guest window; patch 04 pause menu (unpause outside the button's
+  switch, 1 s recheck for late joiners); F18 quiet module replies when the game spoke
+  (GuestErrors.spoken counter); F19 popcorn deltas on action 26, host-authoritative, guest settles
+  after 1 s; F22 day-over gate for orders, hires, claims; machines.lua tells a refused guest once.
+- One existing smoke check changed on purpose: the popcorn wire is now a delta (action 26, Yaw 70)
+  instead of the level (17, Yaw 30) - the coordinator's F19 decision.
+- Not done: F24 (repair desk distance) left as by design; the launcher is still stamped 1.9.5
+  (package.py --check) - publishing is the coordinator's.
+
+### 1.9.6 in-game check (2026-12-03, user away, coordinator's go)
+Host A + guests B and C on one PC, a NEW store (Player_Save6, tutorial on; saves backed up first and
+restored after). Direct link, then 150 ms / 25 ms / 2% through dev/netsim.py. Bridge reads and the
+game's own Blueprint calls only (one test shortcut: Core_Gamemode "End of the day" called from the
+bridge instead of waiting for closing time); no physics/transform writes, no /Script/ hooks.
+- Seen working: tutorial popups (Move Tool, Design Tool) to the guest who placed the shelves, host
+  clear; V/B/E tool effects per player; host samples (popups, pause, cursor, view target, EditMode pp,
+  Designable, FOV, viewport) unchanged at computer, calendar, map, staff book, catalogue; refusals once;
+  achievement 17 to the guest; pause menu with guests (time runs) and alone (pauses); save carry 3/3
+  and the reload (3 tapes on the floor where the guest stood, none rented out); day-over gate; 2 guests
+  at 2 machines, the second at an occupied desk refused once; quest zone advanced the host's quest.
+- Found and fixed (smoke-proven, each check fails without its fix): catalogue sample quest lines on
+  the host (GuestInput._questLines); "(<number>None</>)" in a forwarded popup (tutorials.lua); a free
+  bundle answered "did not go through" (computer.lua: the offer changing counts when the price is 0 -
+  seen fixed); the guest's end-of-day summary missing the video-game rows (dayend.lua STATS +4,
+  appended so older peers line up - seen fixed); carrysync restore() left a loose tape "Currently in
+  Hand" on the guest (150 ms; clears the raw flag).
+- Not reached in this store: return desk / scan tutorials (F1, F2), the counter note, the flyers
+  popup, sounds (not measurable from the bridge), till checkout regression (no customers came).
+- Developed store (coordinator's go: save 1 copied to the free slot 6, checked empty first; the copy
+  deleted after, saves byte-equal to the backup): popcorn F19 seen (a guest's scoop and a host take
+  at the same moment both kept, 1.00 -> 0.60 on both; the host take was the machine's own Update
+  Popcorn Fillness from the bridge, the cup not followed); F18 hire seen (the level-20 refusal once
+  per click on the guest, none on the host); a guest's material pick on a sign reached the host.
+- Found and fixed there: the guest's design-tool click on a text sign / shelf gave only the material
+  list. Each Init Mesh Flow starts with Cast<Core_Gamemode_C>(GetGameMode), which the native HUD
+  stand-in leaves null on purpose. storeedits.lua now watches those flows (Blueprint hooks), and
+  after the guest's own picker trace (guestinput openSkinPicker) opens the actor's own editor (Create
+  Text UI Interface / Create Shelve Title Designer UI) only when the picker came up, turns on the
+  picker's Quit button (the text box takes the keyboard; the game's mesh picker has that button, the
+  material picker hides it), closes the editor when the picker closes, and stops forwarding key
+  presses while it is open. Seen: text typed with B/E/V in it on the host, no guest windows on the
+  host from the typing, editor closed by Quit, the guest walked on; shelf title hidden on both. Also
+  fixed: skinsync put the old words back on that guest until the host's 30 s full list
+  (SkinSync.expect from storeedits; seen held for 15 s). Posters: no material list exists to close
+  an SKU editor from (PosterFrame Init Skin Flow is empty), so none is opened on a guest - known
+  limit. Smoke +16 (854): 10 fail with these fixes reverted; the other 6 are guard cases (no editor
+  where none may open, the session reset) that pass either way. Not checked: a colour picked in the
+  shelf-title editor's own tiles (UI_Designer_ShelveTitleID is not in the dump; the pick hook is on
+  UI_SkinMode).
+- Till on the copy: the guest sat on and left the register cleanly, host clear; no checkout (the
+  copy's day had not started, no customer came to the till).
+- Dump items 1-4: object dump (41 MB, kept outside the repo), viewport
+  stack (host: only its own HUD + perf widget while a guest sat at the computer), post-process at the
+  camera (one unbound volume, EditMode component off, same on host and guest), hook timing (Toggle
+  Machine -> End of Enter 2 ms; End of the day -> Create a new day = the host's clicks; save at the
+  new day).
+- Test artefact, not a bug: force-killing the copies mid-tick left "restyling the town's NPCs on a
+  guest" switched off by Safety; the file was removed.

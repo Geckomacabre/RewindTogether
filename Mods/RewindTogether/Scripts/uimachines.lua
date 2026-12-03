@@ -234,8 +234,29 @@ local seen = {}            -- host: pc full name .. "#" .. number -> when
 local queue = {}           -- host: orders, one placed per tick (the widget keeps one in its frame)
 local lastSig, lastAt, lastBuild = nil, -1e9, -1e9
 
-local function tell(pc, ok, text)
-    Chan.sendTo(pc, "uimres", { ok = ok and "1" or "0", t = text or "" })
+--- F18: what the game had said to this guest when its window opened. A
+--- refusal told after it, once the game has spoken in between, goes quiet:
+--- the game's own line already reached the guest (guesterrors.lua).
+local windowSpoke = nil      -- { key, n, at } the last window's baseline
+local function noteWindow(pc)
+    local key = nil
+    pcall(function() key = pc:GetFullName() end)
+    windowSpoke = key and { key = key, n = require("guesterrors").spoken(pc), at = os.clock() } or nil
+end
+local function gameSpoke(pc)
+    local w = windowSpoke
+    windowSpoke = nil
+    if not w or os.clock() - w.at > 2.0 then return false end
+    local key = nil
+    pcall(function() key = pc:GetFullName() end)
+    return key == w.key and require("guesterrors").spoken(pc) > w.n
+end
+
+local function tell(pc, ok, text, quiet)
+    quiet = (gameSpoke(pc) and not ok) or quiet
+    -- quiet: the game's own line already reached the guest (guesterrors.lua);
+    -- this only clears its waiting state - one notice per refusal (F18).
+    Chan.sendTo(pc, "uimres", { ok = ok and "1" or "0", t = quiet and "" or (text or ""), q = quiet and "1" or nil })
 end
 
 --- The host's map: each room's expansion, by the room's ID, as the game
@@ -281,7 +302,7 @@ local function sendState(now)
     end
 end
 
-local function asGuest(pc, fn) return require("guestinput").asGuest(pc, fn) end
+local function asGuest(pc, fn) noteWindow(pc) return require("guestinput").asGuest(pc, fn) end
 
 --- A room on the map: what a click on it does on the host's own map.
 local function buyRoom(pc, id)
@@ -324,6 +345,7 @@ local function product(pc, page, index, pennies)
     if not UE.valid(spawner) then return tell(pc, false, "The host's catalogue is not ready.") end
     local spawnId = tonumber(UE.TryGet(spawner, "Spawn ID Location"))
     -- The card is never read by the handler (@3539): none is made.
+    local spoke0 = require("guesterrors").spoken(pc)
     local ok, _, err = asGuest(pc, function() w["Market - Click on Button Product Event"](w, nil, cls, pennies) end)
     if not ok then
         Log.warn("catalogue: a guest's order failed on the host: %s", tostring(err))
@@ -334,7 +356,8 @@ local function product(pc, page, index, pennies)
     -- boxed (@7100).
     if spawnId and nameOf(cls) ~= "VHSPlayer_C" and tonumber(UE.TryGet(spawner, "Spawn ID Location")) == spawnId then
         stats.refused = stats.refused + 1
-        return tell(pc, false, "There is no room at the delivery spot - clear it and order again.")
+        return tell(pc, false, "There is no room at the delivery spot - clear it and order again.",
+                    require("guesterrors").spoken(pc) > spoke0)
     end
     stats.orders = stats.orders + 1
     Log.info("catalogue: %s ordered a %s ($%.2f)", UE.PlayerNameOf(pc) or "a guest",
@@ -772,6 +795,7 @@ local function onResult(fields)
         UE.TryCall(widgetOf(firstOf("Catalogue_C")), "Play Payment Sound")
     end
     pending = nil
+    if fields.q == "1" then return end   -- the host's game said why (hosterr)
     require("hud").notice(fields.t ~= "" and fields.t or (ok and "Done." or "That did not go through."), not ok, 3)
 end
 
@@ -798,5 +822,6 @@ end
 
 -- For the tests.
 UIM._stats = function() return stats end
+UIM._onResult = onResult     -- tests
 
 return UIM

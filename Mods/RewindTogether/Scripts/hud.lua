@@ -191,11 +191,12 @@ end
 
 --- The quest panel shows the GUEST's own quests - and a guest whose local
 --- GameMode started a fresh game gets the tutorial ("Access the catalogue
---- located in the office 0/1", measured in 1.7.0). The host's quests are not
---- mirrored, so a guest seeing quests at all is seeing the wrong ones.
+--- located in the office 0/1", measured in 1.7.0). Since 1.9.6 the store's
+--- (the host's) quest lines are shown in it instead, and the guest's own
+--- taken out (tutorials.lua); hidden only with GuestTutorials = false.
 local questHidden = false
 local function hideGuestQuests(w)
-    if questHidden then return end
+    if questHidden or require("tutorials").listOn() then return end
     local panel = UE.TryGet(w, "Quest_Global-Interface_UI")
     if UE.valid(panel) and UE.TryCall(panel, "SetVisibility", 1) then   -- Collapsed
         questHidden = true

@@ -529,6 +529,13 @@ handlers["rt.diag"] = function(_, dev)
     for _, line in ipairs(require("carrysync").statusLines()) do out(dev, "  " .. line) end
     for _, line in ipairs(require("tillmoney").statusLines()) do out(dev, "  " .. line) end
     for _, line in ipairs(require("propsmooth").statusLines()) do out(dev, "  " .. line) end
+    out(dev, "  " .. require("hostguard").report())
+    out(dev, "  " .. require("remotefx").report())
+    out(dev, "  " .. require("tutorials").report())
+    out(dev, "  " .. require("storeedits").report())
+    out(dev, "  " .. require("achievements").report())
+    out(dev, "  " .. require("savecarry").report())
+    out(dev, "  " .. require("guesterrors").report())
     out(dev, "  Set LogLevel = \"debug\" in config.lua for full detail.")
     return true
 end

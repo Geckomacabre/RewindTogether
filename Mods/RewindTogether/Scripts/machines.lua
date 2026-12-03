@@ -351,6 +351,11 @@ local function sitDown(pc, pawn, loc)
             stats.refused = stats.refused + 1
             Log.info("machines: %s sat at the %s, which somebody else is using on the host",
                      UE.PlayerNameOf(pc) or "a guest", UE.ClassNameOf(m))
+            -- Told, once: the guest's own game sat down, the store's did not
+            -- (guesterrors.lua shows it as a refusal).
+            pcall(function()
+                require("rpcchan").sendTo(pc, "hosterr", { t = "Somebody else is using this machine." })
+            end)
         end
         return
     end
@@ -373,6 +378,10 @@ end
 --- Host: guest actions 14-16 (guestinput.lua routes them here).
 function Machines.onGuest(pc, pawn, what, loc, rot)
     if not UE.IsServer() then return end
+    -- A tutorial popup a step here makes comes after a Delay (the return
+    -- desk's, Quest_ReturnBox-ScanReturnMovie_Broken @1205 -> R1260), outside
+    -- any window: tutorials.lua sends it to this guest.
+    require("tutorials").noteCause(pc, "machine")
     if what == "machine" then
         local r = UE.rot(rot)
         if r and r.Pitch > 0.5 then

@@ -649,10 +649,13 @@ end
 
 --- Tell the lookups where an actor class lives, when its path is already
 --- known - the host named it - so findFirst / findAll never walk to learn it.
-function UE.knowClass(short, path)
+function UE.knowClass(short, path, isActor)
     if type(short) ~= "string" or type(path) ~= "string" or classInfo[short] then return end
     if not path:match("^/Game/[%w_/%-%.]+$") or path:match("([^%.]+)$") ~= short then return end
-    classInfo[short] = { path = path, actor = true }
+    -- isActor false: a widget class - findAll walks for it (GetAllActorsOfClass
+    -- never lists widgets), instead of learning it from a live one and giving
+    -- up after a few misses (classFor) on a class that is rarely on screen.
+    classInfo[short] = { path = path, actor = isActor ~= false }
 end
 
 --- Write an FText PROPERTY. Never `obj.Prop = FText(s)` (nor UE.TrySet with
@@ -741,6 +744,14 @@ function UE.findAll(short)
     end
     if hit then return copy(hit) end
     return nil
+end
+
+--- UE.findAll, asked again now: what it found earlier this tick is
+--- forgotten first. For a before-and-after inside one tick (hostguard.lua:
+--- the popups a guest's replay made), where the cached list is the "before".
+function UE.findAllFresh(short)
+    cache["A:" .. short] = nil
+    return UE.findAll(short)
 end
 
 --- The first live actor of a class, or nil: GetActorOfClass (0.008 ms) for

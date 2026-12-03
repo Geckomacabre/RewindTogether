@@ -256,9 +256,31 @@ local function hiredCount(g)
     return tonumber(n) or 0
 end
 
+--- F18: what the game had said to this guest when its window opened. A
+--- refusal told after it, once the game has spoken in between, goes quiet:
+--- the game's own line already reached the guest (guesterrors.lua).
+local windowSpoke = nil      -- { key, n, at } the last window's baseline
+local function noteWindow(pc)
+    local key = nil
+    pcall(function() key = pc:GetFullName() end)
+    windowSpoke = key and { key = key, n = require("guesterrors").spoken(pc), at = os.clock() } or nil
+end
+local function gameSpoke(pc)
+    local w = windowSpoke
+    windowSpoke = nil
+    if not w or os.clock() - w.at > 2.0 then return false end
+    local key = nil
+    pcall(function() key = pc:GetFullName() end)
+    return key == w.key and require("guesterrors").spoken(pc) > w.n
+end
+
 local function tell(pc, ok, text, extra)
     local f = { ok = ok and "1" or "0", t = text or "" }
     for k, v in pairs(extra or {}) do f[k] = v end
+    if gameSpoke(pc) and not ok then f.q = "1" end
+    -- The game's own line already reached the guest (guesterrors.lua): this
+    -- only clears its waiting state, so a refusal is shown once (F18).
+    if f.q == "1" then f.t, f.e = "", nil end
     Chan.sendTo(pc, "stfres", f)
     if not ok then stats.refused = stats.refused + 1 end
 end
@@ -337,7 +359,7 @@ local function cardOn(w, page, boxName, index, pay)
     return count == 1 and found or nil
 end
 
-local function asGuest(pc, fn) return require("guestinput").asGuest(pc, fn) end
+local function asGuest(pc, fn) noteWindow(pc) return require("guestinput").asGuest(pc, fn) end
 
 local function hire(pc, index, pay)
     local gm, g = gatherer()
@@ -347,6 +369,7 @@ local function hire(pc, index, pay)
     if not card then return tell(pc, false, "That applicant is not in the book any more.") end
     local who = textOf(get(UE.TryGet(card, "Staff"), F.name))
     local before = hiredCount(g)
+    local spoke0 = require("guesterrors").spoken(pc)
     asGuest(pc, function() card[HIRE_EVT](card, UE.TryGet(card, "UI_Catalogue_ButtonHireStaff")) end)
     if hiredCount(g) > before then
         stats.hired = stats.hired + 1
@@ -357,7 +380,8 @@ local function hire(pc, index, pay)
     -- The handler counted the store's staff places into the screen (@5-@818).
     local places = tonumber(UE.TryGet(w, "Maximum Staff Hired")) or 0
     local why = places == 0 and "first" or (places == 1 and "second" or "max")
-    tell(pc, false, REFUSALS[why].text, { e = why })
+    local quiet = require("guesterrors").spoken(pc) > spoke0 and "1" or nil
+    tell(pc, false, REFUSALS[why].text, { e = why, q = quiet })
 end
 
 local function fire(pc, index, pay)
@@ -638,6 +662,7 @@ local function onResult(f)
     if not UE.IsClient() then return end
     local ok = f.ok == "1"
     pending = nil
+    if f.q == "1" then return end        -- the host's game said why (hosterr)
     if ok and f.k == "hire" then playHire() end
     local text = (f.e and refusal(f.e)) or (f.t ~= "" and f.t) or (ok and "Done." or "That did not go through.")
     require("hud").notice(text, not ok, 3)
@@ -663,6 +688,7 @@ end
 
 -- For the tests.
 Staff._stats = function() return stats end
+Staff._onResult = onResult     -- tests
 Staff._decode, Staff._encode = decode, encode
 Staff._F, Staff._MOVIE, Staff._HOOKS = F, MOVIE_NAME, HOOKS
 Staff._paths = { book = BOOK_W, cv = CV_W, folder = FOLDER_W, trait = TRAIT_W, dir = DIR, hire = HIRE_EVT, fire = FIRE_EVT }
