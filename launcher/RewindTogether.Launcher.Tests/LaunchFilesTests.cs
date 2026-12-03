@@ -66,6 +66,49 @@ public class LaunchFilesTests
     }
 
     [Fact]
+    public void A_refused_write_is_an_IOException_so_host_and_join_handle_it()
+    {
+        // Windows says "access denied" (UnauthorizedAccessException) for a file or folder the player
+        // may not write; JOIN's handlers only caught IOException and left the session half-started.
+        using var t = new TempDir();
+        var g = Fixtures.FakeGame(t);
+        string tmp = g.LaunchJson + ".tmp";
+        File.WriteAllText(tmp, "");
+        File.SetAttributes(tmp, FileAttributes.ReadOnly);
+        try
+        {
+            var ex = Assert.Throws<IOException>(() =>
+                LaunchFiles.WriteLaunchRequest(g, LaunchRequest.Join("127.0.0.1:27016", "Alex", DateTimeOffset.UtcNow)));
+            Assert.IsType<UnauthorizedAccessException>(ex.InnerException);
+            Assert.False(File.Exists(g.LaunchJson));
+        }
+        finally
+        {
+            File.SetAttributes(tmp, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public void Launcher_path_outside_ascii_is_written_as_a_path_the_mods_lua_can_open()
+    {
+        // Lua's io.open/os.execute use the ANSI code page: a UTF-8 "José" folder is not found
+        // there. The launcher writes the 8.3 short name when the volume has one. Either way the
+        // written path must name the same exe, and an ASCII path must stay exactly as it is.
+        using var t = new TempDir();
+        var g = Fixtures.FakeGame(t);
+        string exe = t.Combine("José Ünicöde 日本", "RewindTogetherLauncher.exe");
+        Fixtures.WriteAt(exe, "this launcher");
+
+        LaunchFiles.WriteLauncherPath(g, exe);
+
+        string written = File.ReadAllText(g.LauncherTxt);
+        Assert.True(written == exe || written.All(c => c < 128), written);
+        Assert.Equal("this launcher", File.ReadAllText(written));
+        string ascii = t.Combine("plain", "RewindTogetherLauncher.exe");
+        Assert.Equal(ascii, LaunchFiles.PathForLua(ascii));
+    }
+
+    [Fact]
     public void Launcher_path_is_written_once_per_change()
     {
         using var t = new TempDir();

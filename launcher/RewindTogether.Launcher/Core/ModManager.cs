@@ -86,6 +86,9 @@ public sealed class ModManager
 
     public InstalledManifest LoadManifest() => InstalledManifest.Load(_manifestPath);
 
+    /// <summary>For a change that saves the manifest again: an unreadable file stops it (see InstalledManifest.Load).</summary>
+    private InstalledManifest LoadManifestForChange() => InstalledManifest.Load(_manifestPath, forChange: true);
+
     public IReadOnlyList<InstalledMod> Managed() => LoadManifest().For(_game).ToList();
 
     public InstalledMod? Find(string id) => LoadManifest().Find(_game, id);
@@ -96,7 +99,7 @@ public sealed class ModManager
     {
         options ??= new InstallOptions();
         FileTransaction.CleanupStale(_game);
-        var manifest = LoadManifest();
+        var manifest = LoadManifestForChange();
         var previous = manifest.Find(_game, who.Id);
         var notes = new List<string>();
 
@@ -261,7 +264,7 @@ public sealed class ModManager
     public void Uninstall(string id)
     {
         FileTransaction.CleanupStale(_game);
-        var manifest = LoadManifest();
+        var manifest = LoadManifestForChange();
         var rec = manifest.Find(_game, id) ?? throw new ModInstallException($"\"{id}\" was not installed by the launcher.");
 
         var folders = rec.LuaFolders.Select(f => Path.Combine(_game.Ue4ssModsDir, f)).ToList();
@@ -314,7 +317,7 @@ public sealed class ModManager
 
     public void SetEnabled(string id, bool enabled)
     {
-        var manifest = LoadManifest();
+        var manifest = LoadManifestForChange();
         var rec = manifest.Find(_game, id) ?? throw new ModInstallException($"\"{id}\" was not installed by the launcher.");
         foreach (string folder in rec.LuaFolders) SetLuaEnabled(folder, enabled);
         foreach (string rel in rec.Files) MovePak(_game.FromRelative(rel), enabled);

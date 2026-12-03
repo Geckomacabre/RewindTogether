@@ -92,8 +92,9 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <functional>
 
-static const int kVersion = 3;
+static const int kVersion = 4;
 
 // ---------------------------------------------------------------------------
 // UE4SS's exported Lua wrapper
@@ -901,10 +902,218 @@ static bool crash_dir(wchar_t (&out)[MAX_PATH])
 }
 
 // ---------------------------------------------------------------------------
+// The frame: an engine-tick callback, and what runs in it
+// ---------------------------------------------------------------------------
+//
+// WHY. The Lua half runs ten times a second and pays microseconds for every
+// engine value it touches; MEASURED (18 Nov 2026, store open, one guest) it
+// took 85 ms of every second on a guest and 100 ms on the host. Work that has
+// to happen on every frame - moving a prop the host sent a new place for a
+// little further along, so that it glides instead of jumping - cannot live
+// there at all.
+//
+// HOW IT GETS A FRAME. UE4SS already hooks the engine's tick and exports
+// Hook::RegisterEngineTickPostCallback(std::function<void(UEngine*, float)>);
+// we hand it one plain function, once per process (the DLL is pinned, so a
+// Lua hot reload neither unloads the code nor registers it again). It is
+// registered when the mod's script loads - where the mod registers its own
+// timers - and never from inside one of UE4SS's callbacks: adding to a list
+// UE4SS is walking is how a test script crashed three guests (PROJECT.md).
+//
+// WHAT IT MAY TOUCH. Only objects Lua handed over while it saw them alive,
+// each checked against the object table before every use (track / still_live,
+// above), at offsets Lua read from reflection. Everything in the callback is
+// SEH-guarded; three faults and it switches itself off for good, and says so
+// in rt_frame_stats. It runs outside the Lua mod's phases, so its own marker
+// (g_frame.inside) is what a crash record can go by.
+
+static int64_t now_us()
+{
+    static LARGE_INTEGER freq = {};
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    // Not c * 1e6 / freq: that overflows after ten days of uptime at 10 MHz.
+    return (c.QuadPart / freq.QuadPart) * 1000000 + (c.QuadPart % freq.QuadPart) * 1000000 / freq.QuadPart;
+}
+
+struct TickApi
+{
+    bool (*available)() = nullptr;                                      // static UE4SSRuntime::IsEngineTickAvailable
+    void (*register_post)(std::function<void(void*, float)>) = nullptr; // Hook::RegisterEngineTickPostCallback
+    bool ok = false;
+};
+static TickApi g_tick;
+
+static bool load_tick_api()
+{
+    if (g_tick.ok) return true;
+    HMODULE m = GetModuleHandleW(L"UE4SS.dll");
+    if (!m) return false;
+    bool all = true;
+    all &= resolve(m, "?IsEngineTickAvailable@UE4SSRuntime@RC@@SA_NXZ", g_tick.available);
+    all &= resolve(m, "?RegisterEngineTickPostCallback@Hook@Unreal@RC@@YAXV?$function@$$A6AXPEAVUEngine@Unreal@RC@@M@Z@std@@@Z",
+                   g_tick.register_post);
+    g_tick.ok = all;
+    return all;
+}
+
+struct FrameState
+{
+    int64_t frames = 0;        // engine ticks seen
+    int64_t faults = 0;        // SEH faults inside the callback
+    int64_t sumUs = 0, maxUs = 0, lastUs = 0;
+    float   lastDelta = 0.0f;
+    bool    off = false;       // switched itself off after faults
+    bool    inside = false;    // the callback is running right now
+};
+static FrameState g_frame;
+static LONG g_frameRegistered = 0;
+
+// The probe: one actor's root component, and where it says it stands. Read
+// only - what proves the callback runs each frame on live game data before
+// anything is allowed to move a thing.
+static Tracked  g_probeRoot;
+static int64_t  g_probeLocOff = -1;
+static double   g_probeLoc[3] = { 0, 0, 0 };
+static int64_t  g_probeReads = 0;
+
+static void frame_probe()
+{
+    if (!g_probeRoot.ptr || g_probeLocOff < 0) return;
+    if (!still_live(g_probeRoot)) { g_probeRoot = Tracked{}; return; }
+    const double* v = reinterpret_cast<const double*>(g_probeRoot.ptr + static_cast<uintptr_t>(g_probeLocOff));
+    g_probeLoc[0] = v[0]; g_probeLoc[1] = v[1]; g_probeLoc[2] = v[2];
+    ++g_probeReads;
+}
+
+static void frame_body(float /*delta*/)
+{
+    __try
+    {
+        frame_probe();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        if (++g_frame.faults >= 3) g_frame.off = true;
+    }
+}
+
+static void on_engine_tick(void* /*engine*/, float delta)
+{
+    ++g_frame.frames;
+    g_frame.lastDelta = delta;
+    if (g_frame.off) return;
+    g_frame.inside = true;
+    const int64_t t0 = now_us();
+    frame_body(delta);
+    const int64_t dt = now_us() - t0;
+    g_frame.inside = false;
+    g_frame.lastUs = dt;
+    g_frame.sumUs += dt;
+    if (dt > g_frame.maxUs) g_frame.maxUs = dt;
+}
+
+// Kept apart from the SEH frame around it: a std::function temporary needs
+// unwinding, which a function with __try may not have.
+static __declspec(noinline) void register_frame_callback()
+{
+    g_tick.register_post(std::function<void(void*, float)>(&on_engine_tick));
+}
+
+// 1 registered now, 2 was registered already, 0 the engine tick is not hooked
+// on this UE4SS build, -1 its exports were not found, -2 the call faulted.
+static int frame_start()
+{
+    if (!load_tick_api() || !load_ue_api()) return -1;
+    if (InterlockedCompareExchange(&g_frameRegistered, 1, 0) != 0) return 2;
+    __try
+    {
+        if (!g_tick.available()) { InterlockedExchange(&g_frameRegistered, 0); return 0; }
+        register_frame_callback();
+        return 1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return -2;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Exports (each is a lua_CFunction)
 // ---------------------------------------------------------------------------
 
 #define RT_EXPORT extern "C" __declspec(dllexport)
+
+// rt_clock_us() -> microseconds on the performance counter (os.clock resolves
+//   a millisecond here)
+RT_EXPORT int rt_clock_us(void* L)
+{
+    if (!load_lua_api()) return 0;
+    Lua lua(L);
+    lua.push(now_us());
+    return 1;
+}
+
+// rt_frame_start() -> see frame_start
+RT_EXPORT int rt_frame_start(void* L)
+{
+    if (!load_lua_api()) return 0;
+    Lua lua(L);
+    lua.push(static_cast<int64_t>(frame_start()));
+    return 1;
+}
+
+// rt_frame_stats() -> registered (0/1), frames seen, faults, switched off
+//   (0/1), microseconds spent in all, the longest, the last, the last frame's
+//   length in microseconds, inside the callback right now (0/1)
+RT_EXPORT int rt_frame_stats(void* L)
+{
+    if (!load_lua_api()) return 0;
+    Lua lua(L);
+    lua.push(static_cast<int64_t>(g_frameRegistered));
+    lua.push(g_frame.frames);
+    lua.push(g_frame.faults);
+    lua.push(static_cast<int64_t>(g_frame.off ? 1 : 0));
+    lua.push(g_frame.sumUs);
+    lua.push(g_frame.maxUs);
+    lua.push(g_frame.lastUs);
+    lua.push(static_cast<int64_t>(g_frame.lastDelta * 1000000.0f));
+    lua.push(static_cast<int64_t>(g_frame.inside ? 1 : 0));
+    return 9;
+}
+
+// rt_frame_probe(rootComponentAddress, offsetOfRelativeLocation) -> 1 watching
+//   it, 0 not a live object (or no arguments: stop watching)
+RT_EXPORT int rt_frame_probe(void* L)
+{
+    if (!load_lua_api()) return 0;
+    Lua lua(L);
+    g_probeRoot = Tracked{};
+    g_probeLocOff = -1;
+    g_probeReads = 0;
+    if (lua.args() < 2 || !lua.is_int() || !load_ue_api()) { lua.push(static_cast<int64_t>(0)); return 1; }
+    const uintptr_t root = static_cast<uintptr_t>(lua.pop_int());
+    const int64_t off = lua.is_int() ? lua.pop_int() : -1;
+    Tracked t;
+    if (off < 0 || off > 0x4000 || !track(root, t)) { lua.push(static_cast<int64_t>(0)); return 1; }
+    g_probeLocOff = off;
+    g_probeRoot = t;
+    lua.push(static_cast<int64_t>(1));
+    return 1;
+}
+
+// rt_frame_probe_read() -> frames it was read on, then x, y, z in thousandths
+RT_EXPORT int rt_frame_probe_read(void* L)
+{
+    if (!load_lua_api()) return 0;
+    Lua lua(L);
+    lua.push(g_probeReads);
+    lua.push(static_cast<int64_t>(g_probeLoc[0] * 1000.0));
+    lua.push(static_cast<int64_t>(g_probeLoc[1] * 1000.0));
+    lua.push(static_cast<int64_t>(g_probeLoc[2] * 1000.0));
+    return 4;
+}
 
 // rt_version() -> integer version, string
 RT_EXPORT int rt_version(void* L)
@@ -912,7 +1121,7 @@ RT_EXPORT int rt_version(void* L)
     if (!load_lua_api()) return 0;
     Lua lua(L);
     lua.push(static_cast<int64_t>(kVersion));
-    lua.push("RewindNative 3 (player-0 redirect, HUD stand-in, UE4SS name-cache repair, crash reports)");
+    lua.push("RewindNative 4 (player-0 redirect, HUD stand-in, UE4SS name-cache repair, crash reports, the frame)");
     return 2;
 }
 

@@ -60,6 +60,7 @@ local Safety = require("safety")
 local UIM = {}
 
 local ACTION_SIGN, ACTION_ROOM, ACTION_ORDER = 19, 20, 21
+Chan.newestOnly(ACTION_SIGN)       -- which sign is chosen: the newest word counts
 local KIND_PRODUCT, KIND_STATION = 1, 2
 local OP_HOST  = "a guest's catalogue, expansion or sidewalk-sign choice on the host"
 local OP_GUEST = "the store's screen machines on a guest"
@@ -115,6 +116,7 @@ local stats = { sent = 0, orders = 0, rooms = 0, ads = 0, refused = 0, cardsShow
 local function round(v) return math.floor((tonumber(v) or 0) + 0.5) end
 
 local function nameOf(o)
+    if not UE.valid(o) then return nil end     -- a null object's name is a crash, not an error (carrysync.lua)
     local n = nil
     pcall(function() n = o:GetFName():ToString() end)
     return n

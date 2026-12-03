@@ -996,3 +996,125 @@ Reported by the user while watching the two copies.
 - Measuring tip: `gw.py shot` takes about three seconds, longer than a three-second notice, so read
   the HUD's UI_Error (txt_error, Current Time / Animation Time) through the bridge instead of
   screenshotting it.
+
+### 1.9.5 review and the open items, offline (2026-12-02)
+
+No game was launched; nothing was deployed. Baseline before any edit: `py Check-Mod.py` exit 0,
+`native\RewindNative\build.bat` exit 0 (test_standin and test_namecache all PASS, DLL built). The whole
+uncommitted 1.9.5 diff and the two new files (prof.lua, tillmoney.lua) were read for crash-class and
+correctness faults: engine objects across ticks, unguarded engine calls, nil handling, host/guest
+mix-ups, packet numbering, per-tick cost, a disconnect or rejoin mid-action.
+
+Found and fixed (each with a smoke.lua case that fails without the fix):
+- **rpcchan.lua:479 `orderAction` (+ `drain` 439, `giveUp` 458, `releaseDue` 525)** - the STILL OPEN
+  "clicks done out of order after packet loss". The host acted on each press as it arrived; now a press
+  two or more numbers ahead of the last acted on waits (max 0.4 s from the first held, never extended by
+  later arrivals) for the missing one, then all go in number order; a drag sample waits for its press; a
+  press arriving after the wait gave up is dropped as `late`. 11 new checks in "guest actions: guest to
+  host" (held, released in order, given up after 0.4 s, late one dropped, drag press before its samples,
+  samples do not extend the wait, failed send) and the old "click heard late" check now asserts order.
+- **rpcchan.lua:699** - a press whose first copy could not be sent still used up its number: a gap the
+  host would now wait 0.4 s on. The number is given back.
+- **machines.lua:279 `giveBackLeft`, called at :552** - a guest who LEFT (quit, crash, dropped) while
+  seated at the return desk / a snack shelf: the host freed the machine but left its drag cursor bound to
+  the gone pawn, mid-drag if they left mid-drag, so the host could not drag there again. Now the drag is
+  ended as cancelled and the cursor taken back by the host. Not seen in the game.
+- **tillmoney.lua:127/157/273** - a guest's own bill ("twin") could be paired with a host bill that was
+  already on the counter (or a drawer stack, if those reach a guest as copies) at the click: that one was
+  hidden and the real copy stayed in view - two bills where the host has one. Only bills newer than the
+  click are paired now.
+- **mirror.lua:367** - with more than 24 reserved / for-sale tapes the host sends the sticker list in
+  several messages; the guest remembered only the last, so each message redid its ~10 ms pass over all
+  tapes every 45 s. Each list is remembered now.
+- **main.lua:622** - RewindNative 4's engine-tick callback (a `std::function` handed to UE4SS across
+  the DLL boundary; all it runs yet is a dev probe) was registered in every game by default and is not
+  recorded as ever run in the game. Opt-in now: `Config.NativeFrame = true`.
+- Also: smoke now covers guestinput.lua:1201 (a click on a customer / request at the counter does not
+  put the guest on the register - 1.9.5 said "not in the mod's checks either"), and carrysync.lua:730
+  keeps the longest full slot pass apart from the others in rt.diag (for the unexplained 10-18 ms).
+
+Looked at and left alone (no fault found, or a cost only the game can measure): carrysync's hold-back
+(ReceiveTick hook on every pawn on a guest - UE4SS's per-call cost unmeasured), its record/slot passes
+(numbers and paths only across ticks), talksync's host-controls repair, machines' cursor hand-over and
+tape boost, guestinput's event-hook presses, prof.lua, the native frame code (SEH-guarded; probe reads
+only tracked live objects). A 1.9.5 guest with a 1.9.4 host (or the reverse) decodes the numbered Roll
+differently; covered by the "same version" rule (Net.VERSION 1.9.5), no compatibility code added.
+
+STILL OPEN items in VERSION.txt 1.9.5:
+- Clicks out of order after loss: fixed, in the mod's checks only (in-game list 1-2).
+- Return desk glide in steps, drag arrow / tray highlight host-only, mid-return join, real drag: not
+  fixable offline - smoothing means the guest moving the tape every frame (the native frame is the
+  intended road), and only the game shows whether it looks right.
+- Handing a customer what they asked for since the numbered clicks: needs the game (the request zone is
+  host-only; in-game list 6).
+- A guest not seeing the request's ghost / "give" prompt: new work, not a fix; not attempted.
+- Shelf passes of 10-18 ms: not fixable without a measurement; the diagnostic above is for it (list 9).
+
+For the in-game worker - two copies (`py dev/coop_test.py up`, slot A host, slot B guest), the 1.9.5
+working tree deployed; back up saves first; give the copies a few seconds after any scripted move:
+1. Order under loss: `py dev/netsim.py --lag 150 --jitter 25 --loss 10`, guest joined through 27016.
+   From B, 100 take-then-put pairs on a shelf slot ~150 ms apart (aim in one bridge call, then
+   `py dev/bridge.py B "lua require('guestinput')._onPress(2)"` / `_onPress(1)`). Proof: after every
+   pair hand, stack and slot agree on both (`py dev/worldcheck.py`); on A
+   `py dev/bridge.py A "lua local s=require('rpcchan').stats() return s.held, s.gaveUp, s.late, s.stale"`
+   shows held > 0 and late 0 or near it (the same numbers are on `py dev/bridge.py A rt.status`, line
+   "Guest presses: N copies dropped, N held for the one before, N waits given up, N too late, N stale";
+   that line is absent while all are 0). Then a DIRECT join with the same 100 pairs: held must be 0
+   (no 0.4 s delays without loss).
+2. Till under loss: the same link, a cash customer, B counts change click-click-click (5+ bills).
+   Proof: the host's counted change equals the guest's clicks, in order; the drawer is not shut early.
+3. Drag start under loss: B seated at the return desk with a tape needing a rewind (PROJECT.md "Working
+   the return desk by script"), press on the rewinder's cursor, hold and turn, let go - five times on the
+   10% link. Proof: the door ends shut on both every time; no cursor on A left with `Started Testing`
+   true afterwards.
+4. Guest leaves while seated: B at the return desk mid-drag (pressed, held), then kill B's process.
+   Proof within ~1 s on A: `py dev/bridge.py A rt.diag`, Machines line "1 given back"; the desk's
+   Cursor-Movement_Distance_C has `ref As Player Character` = A's pawn and `Started Testing` false;
+   then A sits at the desk and drags the rewinder's door itself - it moves; A's crosshair is normal.
+5. Till twin with a bill already on the counter: A counts one $5 onto the counter itself, then B (at the
+   till for the same sale) clicks a $5 stack. Proof: B's screen shows the same bills on the counter as
+   A's (two, not three), `py dev/bridge.py B "lua return require('tillmoney')._stats().paired"` +1, and
+   A's first bill is not hidden on B.
+6. Handing over: a customer collecting a reserved movie; B says "Sure!", B clicks the customer with the
+   right tape (real numbered clicks, not a test call). Proof: taken, the customer leaves with it, both
+   games' hands agree; then a request B said yes to, handed over by A. Also: B clicks a customer standing
+   at the till - B's talk opens, the till (`Player In Checkout Mode` on A) stays off.
+7. Stickers > 24: with more than 24 tapes reserved or for sale on A, join B. Proof: all show the sticker on
+   B; `py dev/bridge.py B "lua return require('mirror')._stats().stickerPasses"` grows by the number of
+   messages once, then not again for 120 s.
+8. Native frame: default config - `py dev/bridge.py A rt.prof` (and B) prints "The native frame: not
+   running (off - Config.NativeFrame = true turns it on)". Then `Config.NativeFrame = true` in the TEST
+   copy's config only, relaunch both, 10 minutes of play: no crash, rt.prof prints "The native frame:
+   running, N frame(s)" with N growing and "0 fault(s)".
+9. Shelf passes: B stands by shelves and does 20 take/put clicks. Proof: `py dev/bridge.py B rt.diag`,
+   "Carrying" line, "(N full pass(es), the longest X ms; of the others Y ms)" - if the
+   longest full pass is the 10-18 ms and the others stay small, the long ones are the full passes.
+10. Unmeasured since 1.9.5: B's frame time with the hold-back armed (a tape of the host's in hand, a
+    customer waiting within 5 m) against idle (empty hands, far away). `CarrySync._holdBack = false` only
+    disarms it: the ReceiveTick hook stays registered, so its own base cost needs a run without it.
+
+Final state (2 Dec): `py Check-Mod.py` "All checks passed." / "Mod checks passed.", exit 0;
+native/RewindNative/build.bat exit 0 ("All name-cache checks passed.", RewindNative.dll built; no native
+source changed in this review). Touched in this review: rpcchan, machines, tillmoney, mirror, main,
+native, carrysync, commands (Scripts/*.lua), test/smoke.lua, VERSION.txt, PROJECT.md, MODLOG.md.
+
+### 1.9.5 live checks with the player on the guest (2026-12-03, 00:40-02:10)
+Two copies on this PC (host A by Steam, guest B direct, 127.0.0.1), the player on B's mouse; the mod
+recorded both games every frame through Blueprint hooks only (dev bridge, %TEMP%\rtp rec3one/4/5/7/8).
+- **Freeze, 01:01**: a recorder hooked /Script/Engine AudioComponent:Play / GameplayStatics sound calls.
+  UE4SS made them native FuncPtr hooks ("no function map entry ... AN_FootStep_C") and BOTH game threads
+  spun in hook dispatch. Stacks read with WinDbg's cdb -pv before killing. devbridge.lua now refuses
+  /Script/ hooks from snippets (smoke case). Never hook native functions in this game.
+- Measured and fixed (details and "seen / checks only" in VERSION.txt): hand-over into the customer's
+  basket (guest copy, Basket_C does not replicate); a paying customer's bones kept fresh off screen on the
+  host (cash 15/15); the guest's drawer notes clickable + drawer sounds (11/11, 22 sounds); machine sounds
+  mirrored (scan beep 2/2); propsmooth.lua: the guest draws a prop's glide between the host's 10 Hz updates
+  (root RelativeLocation property + SetAbsolute(false,false,false) - no struct-arg calls - measured to move
+  the mesh; StaticFindObject each frame, no pointers kept; SphereOverlapActors around checkouts/desk/players
+  at 2 Hz under Safety.guard), counter glides 112-123 ms -> 9-30 ms median, 0.094 ms/frame; host 60 Hz
+  boost on PickupActor "Move object to a location" (the scanner's; the customer's drop is
+  BTTask_DropProductAtCheckOut, no PickupActor function - probe saw 0 calls); "can be Pick Up" off on
+  the guest for a customer's counter things (host false / guest true, read on both).
+- Still open: 2/19 change notes not taken on the host; the 50 cm drop into the bag; the last batch
+  (02:05) not re-run in a checkout - no customers came while the user was away (guest at the entrance,
+  no way to walk it from the bridge without a transform write).

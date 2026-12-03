@@ -169,6 +169,15 @@ public class SelfUpdateTests
         Assert.Contains("limiting", ex.Message);
     }
 
+    [Fact]
+    public async Task Checker_reports_githubs_secondary_rate_limit_429_as_a_rate_limit()
+    {
+        using var server = new FakeReleaseServer();
+        server.Serve("/repos/o/r/releases/latest", "{}", status: 429);
+        var ex = await Assert.ThrowsAsync<UpdateException>(() => new UpdateChecker().LatestAsync(server.Base, "o/r", CancellationToken.None));
+        Assert.Contains("limiting", ex.Message);
+    }
+
     // ------------------------------------------------------------------ the install
 
     [Fact]

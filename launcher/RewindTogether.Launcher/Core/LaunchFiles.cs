@@ -117,11 +117,41 @@ public static class LaunchFiles
     public static void WriteLauncherPath(GameInstall game, string exePath)
     {
         if (!Directory.Exists(game.Win64)) return;
+        string forMod = PathForLua(exePath);
         string current = AtomicFile.TryReadShared(game.LauncherTxt) ?? "";
-        if (current.Trim() == exePath) return;
-        AtomicFile.WriteAllText(game.LauncherTxt, exePath);
-        Log.Info("Wrote launcher path to " + game.LauncherTxt);
+        if (current.Trim() == forMod) return;
+        AtomicFile.WriteAllText(game.LauncherTxt, forMod);
+        Log.Info("Wrote launcher path to " + game.LauncherTxt + (forMod != exePath ? $" (as {forMod})" : ""));
     }
+
+    /// <summary>
+    /// The path as the mod can use it. launchfile.lua opens it with Lua's io.open and starts it
+    /// with os.execute, which hand the bytes to the C runtime's ANSI functions: a UTF-8 path with
+    /// letters outside ASCII (a user folder named "José", say) is not found there. For such a path
+    /// the file's 8.3 short name is used when Windows has one and it is plain ASCII; an ASCII
+    /// path is returned unchanged.
+    /// </summary>
+    internal static string PathForLua(string path)
+    {
+        if (path.All(c => c < 128)) return path;
+        try
+        {
+            uint n = GetShortPathNameW(path, null, 0);
+            if (n == 0) return path;
+            var sb = new StringBuilder((int)n);
+            uint got = GetShortPathNameW(path, sb, n);
+            if (got == 0 || got >= n) return path;
+            string shortPath = sb.ToString();
+            return shortPath.Length > 0 && shortPath.All(c => c < 128) ? shortPath : path;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return path;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetShortPathNameW(string longPath, StringBuilder? shortPath, uint bufferLength);
 
     /// <summary>Parses status.json. Returns null if it is missing, mid-rewrite or not JSON - the caller retries.</summary>
     public static ModStatus? ParseStatus(string? json)

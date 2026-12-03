@@ -496,7 +496,7 @@ public sealed class PlayViewModel : ObservableObject, IDisposable
         catch (SteamInitException ex) { await FailSessionAsync("Could not connect through Steam", ex.Message); }
         catch (TunnelBindException ex) { await FailSessionAsync("The tunnel port is busy", ex.Message); }
         catch (TimeoutException ex) { await FailSessionAsync("Steam did not respond", ex.Message + " Check that Steam is online and try again."); }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
             await FailSessionAsync("Joining did not start", ex.Message);
         }
@@ -565,7 +565,7 @@ public sealed class PlayViewModel : ObservableObject, IDisposable
             if (!GameProcess.IsRunning(game)) GameProcess.LaunchViaSteam();
             SetPhase($"Joining {addr}... the game connects by itself, even from the main menu.", "info");
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             await FailSessionAsync("Joining did not start", ex.Message);
         }

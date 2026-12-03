@@ -171,7 +171,16 @@ public sealed class DiscordIpcClient : IDisposable
         if (len is < 0 or > 1 << 20) throw new IOException("Discord sent a frame that makes no sense.");
         var body = new byte[len];
         s.ReadExactly(body);
-        return (op, JsonNode.Parse(body) as JsonObject);
+        try
+        {
+            return (op, JsonNode.Parse(body) as JsonObject);
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            // Another program can own a discord-ipc-N pipe. A JsonException is not among what the
+            // status thread catches, so it used to end that background thread - and the launcher.
+            throw new IOException("Whatever answers on Discord's pipe did not send JSON.", ex);
+        }
     }
 }
 

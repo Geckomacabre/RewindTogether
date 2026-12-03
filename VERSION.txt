@@ -1,6 +1,6 @@
 Rewind Together
-Version: 1.9.4
-Built:   2026-11-16
+Version: 1.9.5
+Built:   2026-11-17
 Game:    Retro Rewind (Steam AppID 3552140), tested on Steam build
          26584658 (the Video Game Rental update and its 11 Nov patch)
 Engine:  Unreal Engine 5.4
@@ -16,6 +16,403 @@ type it, press Enter), or the launcher's Play tab.
 
 You need your own copy of Retro Rewind on Steam. Nothing from the
 game is included here: this is only the mod.
+
+
+CHANGES IN 1.9.5  -  a guest's hands, stack and shelves are the host's;
+                     the till's money, clicks and conversations.
+------------------------------------------------------
+  NOT RELEASED YET. Each item says how far it was checked: on two
+  copies of the game (17 Nov, a 150 ms simulated connection, partly
+  with a real player on the guest's mouse), or only in the mod's own
+  checks.
+
+  * REPORTED (live, 2 Dec, the player on a guest through a 150 ms /
+    10% loss link): picking up and putting away tapes "so broken".
+    Measured the same minutes with a frame-by-frame recorder on both
+    games, three causes, all changed:
+      - A tape lying loose (on the floor, a counter) could not be
+        clicked in the guest's own game: the game makes a thrown
+        thing solid only where the throw runs - the host. The guest's
+        click picked up nothing while the host picked it up, every
+        later click was one off, and a click with the host's tape in
+        hand THREW it (back 0.2 s later). The host now tells guests
+        where its loose things lie and the guest's copies there are
+        solid too. (Seen in the game: "6 thing(s) lying loose on the
+        host can be picked up here too" on the guest.)
+      - Between the two halves of the host's answer to a take (the
+        tape in hand to the stack, the new one to the hand - each
+        arrives by itself) the guest's hand was emptied, on every
+        take. The hand is now left alone until the host has answered.
+        (Seen in the game: hand changes to an EMPTY hand without a
+        click, from most takes before to 0 of 39 clicks after.)
+      - A player who keeps clicking (every 0.4-0.9 s) never had the
+        hand and stack put right: that waited for 1.2 s without a
+        click. Measured on the second build: they agreed before 25 of
+        35 clicks. The host now answers every click with what the
+        guest then holds, and the guest is put right as soon as that
+        answer is in, before the next click. (Seen in the game, the
+        player's own clicks on a direct link: hand and stack agreed
+        before 129 of 131 clicks; 139 answers, 233 put right early.)
+
+  * REPORTED (live, 3 Dec): "handing things to customers is bugged
+    still". Measured on both games, 2 of 2 hand-overs: the customer
+    took the tape (both games showed it in the hand), then the host's
+    customer put it in its basket - and on the guest the tape fell
+    out of the hand and hung in the air where the hand had been. A
+    customer's basket is each game's own (it does not travel), so the
+    guest could not follow the host's "in that basket". The guest now
+    puts it in its own copy of that customer's basket. (Seen in the
+    game, the player's own hand-overs: 5 of 5 ended in the customer's
+    basket on both games.) A thing the customer then takes out of the
+    basket to lay on the counter is let go, never put back. (Seen in
+    the game: 2 let go on the guest, none put back.)
+
+  * REPORTED (live, 3 Dec): "i cant grab cash". Measured: the cash a
+    paying customer holds out was up to 65 cm apart on the two games
+    - raised with the hand on the guest, left low on the host, whose
+    NPCs only move their bones while the HOST looks at them. A
+    guest's click on the cash it saw met nothing on the host. The
+    host now keeps a paying customer's bones up to date off screen.
+    (Seen in the game: 11 paying customers kept up to date on the
+    host, the guest's own clicks took the cash 15 of 15 times.)
+
+  * REPORTED (live, 3 Dec): "the cash register and check out is still
+    buggy", and "no audio there". Measured, step by step:
+      - The guest's drawer opened and shut on the screen but the notes
+        in it stayed unclickable and silent: the host's game makes
+        them clickable when its own drawer animation ends, and plays
+        the drawer sounds there. The guest now does both when the
+        host's drawer opens or shuts. (Seen in the game: 11 opens, 11
+        shuts, 22 drawer sounds on the guest; counting the change on
+        the guest worked - 19 notes slid, from 0.)
+      - The scanner's beep, the drop box's beep and doors, the till's
+        bell and the rewinder's sounds played only on the host. The
+        guest now plays each machine's own sound on its own copy when
+        the host's machine plays it, once. (Seen in the game for the
+        scanner's beep: 2 on the host, the same 2 on the guest, 01:26;
+        the others in the mod's own checks only.)
+      - The things a customer lays on the counter, and each scanned
+        thing sliding to the bag, moved on the host every 11 ms but on
+        the guest every 112-228 ms, in jumps of 25 cm and more: a prop
+        is sent ten times a second, and the engine draws a prop where
+        each update puts it. Sending the glides more often from the
+        host did not reach the customer's placing (measured on the
+        next build: unchanged, 112-123 ms - the placing is not one of
+        the item's own glides). Now the guest draws the glide itself:
+        between the host's updates it moves the thing smoothly, about
+        one update behind, and ends exactly where the host put it;
+        a jump of more than 2 m, a thing in a hand or basket, and what
+        the guest's own game moves are left alone. The host still
+        sends the item's own glides (the scanner's) sixty times a
+        second. (Seen in the game, the player's checkout at 01:51:
+        the guest's updates for those things came every 9-30 ms
+        (median; before 112-123 ms), jumps of more than 25 cm 0-4 a
+        thing (before 5-9) - the ones left are the next two points.
+        Its cost, timed on the guest: 0.094 ms a frame on average.)
+      - Clicking a thing on the counter to scan it put it in the
+        guest's own hand for 100-190 ms, then back (on the host it was
+        only scanned). The game picks up only what "can be Pick Up";
+        read on both games, every thing on the counter: off on the
+        host, on on the guest - it does not travel. The guest now turns
+        it off on a customer's things by the checkout. (In the mod's
+        own checks only so far.)
+
+    STILL OPEN:
+      - 2 of 19 notes the guest clicked while counting the change were
+        never taken on the host (the host's replayed click hit no
+        money). Suspected, not proven: the host's replay met the note
+        still sliding from the previous click.
+      - At the end of a scan, the thing drops about 50 cm into the bag
+        in one jump on the guest (the host has jumps there too).
+      - Not re-run in the game after the last changes (no customer
+        came while it could be scripted): a full checkout with the
+        scan-click fix, a requested movie handed over, ten shelf takes
+        and puts, a tape returned at the desk with its sounds counted.
+
+  * The dev bridge refuses hooks on the engine's own functions (paths
+    starting /Script/). A test recorder hooked the engine's sound
+    calls and both games stopped answering (3 Dec, 01:01); UE4SS
+    cannot run such a hook here. Only the dev bridge is affected; the
+    mod never did this.
+
+  * REPORTED (live, 18 Nov): "the return desk is laggy and buggy" -
+    asked which step, the player said both: taking or scanning
+    tapes, and the rewinder's drag. Found and changed, all for a
+    guest:
+      - With a scanned tape in hand, EVERY click at the desk made
+        the guest's own game throw it. Its own game has nothing in
+        the tray, on the scanner or in the rewinder to click on, so
+        a click with something in hand could only throw; the tape
+        lay loose on the desk 0.2 s after the click and was put back
+        in the hand 1.4 s after it (measured). At a machine the host
+        works for a guest - the return desk, the popcorn and slushie
+        machines, the snack shelves - a guest's game now keeps what
+        it holds, and the host's answer decides. (Seen in the game
+        by script: the same click with the tape staying in the hand;
+        then a whole session at the desk with up to six tapes in
+        hand, a rewind and its drag included, without one
+        correction. Not yet confirmed by the player's own mouse.)
+      - A tape gliding from the tray to the scanner crossed the desk
+        in 6 steps a second on a guest's screen (measured frame by
+        frame: 7 places in 1.1 s while the screen drew 59 frames a
+        second). The tapes in play at the desk are sent oftener
+        while a guest sits there: 15 steps a second now. Better, not
+        smooth - see STILL OPEN.
+      - Short freezes, anywhere in the store. The sticker fix
+        below, as first written on 17 Nov, sent a guest a "sticker
+        off" for EVERY tape whose state was set - each rental at the
+        checkout, each return - and the guest searched all its tapes
+        for each one. Measured on the guest: 73 of them in 75
+        seconds of an open store, in bursts of 6 to 11, each costing
+        11 ms (so 60 to 120 ms a burst; the freeze itself was not
+        timed). Only a sticker that is really put on or taken off is
+        sent now. (Measured after: 1 in 162 seconds, 17 customers.)
+      - A drag (the rewinder's door) moved in steps. The host heard
+        the guest's hand 10 times a second and its parts came back
+        5 times a second; now about 22-25 times a second each way.
+        (Measured in the game by script.)
+      - A guest sitting down at the return desk was also handed the
+        POPCORN machine's drag (3.3 m away), and no drag was ever
+        handed back - that machine then listened to a guest who was
+        not at it. A guest now gets only its own machine's, and gives
+        it back when it gets up. (Seen in the game: the popcorn
+        machine's stayed the host's; the rewinder's went to the
+        guest and back to the host when the guest got up.)
+      - The test link: the player tried the desk through the test
+        rig's simulated bad connection (150 ms there and back, 1% of
+        packets lost). The game shows its own "HIGH LATENCY" notice
+        on a guest joined through it, and none on a guest joined
+        directly.
+    (Worked through in the game as a guest, by script on two copies:
+    a returned tape from the tray to the scanner to the hand; and
+    one that needs rewinding - its case opens, the tape goes into
+    the rewinder, the door is dragged shut, it rewinds, goes back
+    in its case and to the hand. Both games showed the same at each
+    step; of 119 machine animations none was without its object on
+    the guest. The drag was scripted - the button "held" by the
+    script, the view turned in steps - not a real press, hold and
+    let-go.)
+  * FIXED (reported live): "I can't interact with customers" - a
+    guest could not give a customer what they had asked for. The
+    request is a zone only the host has, and it knows one player:
+      - the guest's own game, with nothing to give the tape to, threw
+        it at the customer while the host judged the same click. It
+        now keeps the tape in the hand while the guest aims at a
+        customer who is waiting for something, and the host's answer
+        decides: taken, refused (it stays in the hand), or thrown;
+      - a request a GUEST said yes to stayed tied to that guest, so
+        the host could not hand anything over. It is the host's again
+        after every guest's press, and guests are lent it as before;
+      - a click on a customer or their request at the counter should
+        no longer also put the guest on the register (in the mod's
+        checks since 2 Dec; NOT seen in the game - no customer stood
+        at the counter in these runs).
+    (In the game, two copies, clicks sent by script through the mod's
+    own click path, not a real mouse: the guest talked to a customer
+    collecting a reserved movie and said "Sure!"; with the WRONG
+    reserved tape in hand the host counted one wrong try and the tape
+    stayed in the guest's hand, never thrown; with the RIGHT one the
+    request took it, the customer left with it in the basket, and the
+    tape that had been on the guest's stack moved up into the hand on
+    both games. In those runs the tapes were put in the guest's hand
+    by a test call on the host; separately, the guest's own clicks put
+    a reserved tape into the reserve rack and took it out again, the
+    same on both games. A throw aimed away from the customer landed
+    in the same place on both. Not yet: a real mouse; the host handing
+    over after a guest said yes; video game and snack requests.)
+  * FIXED (reported live): "the guest game doesn't have the reserved
+    stickers on the cases". The sticker was only sent when it was put
+    on, so a guest who joined later saw none of the ones already
+    there. The host now also sends where its reserved and for-sale
+    tapes stand, when a guest joins and now and again after. (In the
+    game: before, the host showed it on 4 tapes in the store and the
+    guest on 2; now 5 and the same 5, seen on the guest's screen.
+    For-sale stickers go the same way but were not looked at.)
+  * FIXED: a guest's click could be lost on the way to the host -
+    "I clicked and nothing happened". A click was sent twice, but
+    both copies left in the same network packet, so one lost packet
+    lost the click. Each click is now numbered and sent three times
+    in three different packets (at once, about 50 ms and 250 ms
+    later); the host acts on the first copy it hears and drops the
+    rest. The old rule that told copies from clicks by their timing
+    ("the same action within 40 ms is one press") is gone: it could
+    swallow the next click. What is the newest value of something
+    rather than an event - the mouse wheel's count, a drag, sitting
+    down at a machine, a piece of furniture's turn - is dropped when
+    it arrives after a newer one. (Measured in the game, two copies,
+    a simulated link losing 10% of packets each way, scripted
+    clicks: before, 21 of 150 clicks never reached the host; now 2
+    of 600. Then 12 take-a-tape / put-it-back clicks on that link
+    and 4 on the usual 1% link: both games agreed after every one,
+    each replayed once. The wheel, by script - the game's own scroll
+    called on the guest holding three tapes, one turn and then three
+    quick ones: hand and stack the same on both games each time.
+    Drags and the "newest only" rule: in the mod's checks only. Not
+    yet: a real mouse or wheel.)
+  * SAFER: asking a game object that is not there for its name ends
+    the game on the spot (seen: a test snippet of mine did exactly
+    that to the host, "reading address 0x18"). Six of the mod's own
+    helpers asked without looking first; they look first now.
+  * FIXED (reported live): "the host game is frozen". After a guest
+    talked to a customer the HOST could not walk any more: mouse
+    pointer on screen, no dialog. A talk switches "the player" to
+    dialog controls when it begins, and a customer answers a click a
+    moment later, by which time "the player" is the host again; the
+    end of the talk then freed the guest instead. The host's controls
+    are now put back at once, and a guest's talk ending no longer
+    pulls the host out of a menu. (Measured in the game: the host's
+    controller stuck exactly so, with no talk left anywhere, and
+    freed by the same calls. The automatic repair is only in the
+    mod's checks: it has not yet been seen to act in the game, and
+    which kind of talk left the host stuck was not caught in the
+    act.)
+  * FIXED (reported by a friend): counting change at the till "felt
+    wrong" and was "very laggy" for a guest. The game's own click on
+    a bill stops half-way on a guest (it asks for something only the
+    host has), so the guest only ever saw the host's bill arrive,
+    late and in jumps - and the half-made bill stayed on its stack
+    and blocked the next click. The guest's own game now finishes the
+    click: the bill or coin slides onto the counter at once with the
+    game's own animation and sounds, the drawer's display counts it,
+    and the host's copy is swapped in unseen. (In the game, with a
+    simulated cash payment: one bill slid, was counted, the host's
+    copy was hidden on the same spot, and clearing the host's
+    counter took the guest's bill with it. Not yet in the game: a
+    real customer's sale with a real mouse, coins, taking one back.)
+  * FIXED: a guest's click is sent to the host at the click itself.
+    It was read 30 times a second: the aim sent was the aim a frame
+    or two later, and a short click across a long frame was never
+    sent (the guest's game took the tape, the host never heard).
+    Exactly one per press - the game runs its own handlers on every
+    frame a button is down. (In the game, with a real mouse: each
+    click sent once and replayed once on the host. The longer run -
+    26 pick-ups and put-aways, each in the same slot on both games
+    with the same hand and stack order - was recorded on the build
+    before, which still sent each click two or three times.)
+  * FIXED: a small freeze about once a second for a guest standing
+    by shelves (the new shelf bookkeeping took 15-30 ms each time).
+    It now takes about 2.5 ms, half a second apart. (Measured in the
+    game.)
+  * FIXED: another player on the register stood in the floor mat to
+    the ankles, and one reading the catalogue stood inside the desk
+    (the game parks the player where the camera has to be). Their
+    body now stands on the floor in front of the machine. (Seen in
+    the game on the host's screen: the register and the catalogue.
+    Other machines use the same rule but were not each looked at.)
+  * SAFER: the new shelf bookkeeping kept game objects from one look
+    to the next - the pattern behind the 1.7.0 guest crashes. It
+    keeps numbers only now, and each new part can be switched off by
+    itself after a crash.
+  * FIXED (was STILL OPEN): when the first two copies of a click
+    were lost, the third arrived a quarter of a second late, and a
+    click the guest made in between was done first on the host. The
+    host now does a guest's clicks in the order they were made: a
+    click whose predecessor has not arrived waits for it, at most
+    0.4 s, and then they are done in order. A click that turns up
+    later still than that would be out of order and is not done (the
+    guest's own game corrects its hands as before). A drag's movement
+    waits for the click that started the drag the same way. Costs
+    nothing while nothing is lost; a click lost in all three copies
+    (2 in 600 at 10% loss) delays the next one by 0.4 s. A guest
+    whose click could not be sent at all no longer leaves a gap in
+    the numbering. (In the mod's checks only, 2 Dec - not yet in the
+    game.)
+  * FIXED: a guest who left the game (quit, crashed, lost the
+    connection) while sitting at the return desk or a snack shelf
+    left that machine's drag (the rewinder's door) bound to them, and
+    if they left mid-drag, still running: the host could not drag
+    there again. The host now ends such a drag and takes the machine's
+    drag back. (Found by reading the code; in the mod's checks only,
+    2 Dec - not yet in the game.)
+  * FIXED: counting change at the till as a guest - the host's copy of
+    a bill that was hidden could be one that already lay on the
+    counter before the click (the host's own counting, or another
+    guest's), leaving two bills in view. Only a bill the host makes
+    after the click is taken for it now. (Found by reading the code;
+    in the mod's checks only, 2 Dec.)
+  * QUICKER: with more than 24 reserved / for-sale tapes in the
+    store, a guest went through all its tapes (about 10 ms) for every
+    sticker list the host sent, every 45 seconds, instead of once.
+    (Found by reading the code; in the mod's checks only, 2 Dec.)
+  * SAFER: RewindNative 4's new per-frame callback (for work to come:
+    a prop gliding between the host's updates) was registered in
+    every game at start-up, though all it runs yet is a test probe
+    and it had not been run in the game. It is off now unless
+    config.lua says Config.NativeFrame = true. (In the mod's checks.)
+  * STILL OPEN, the return desk for a guest: a tape the host moves
+    still glides in steps on a guest's screen (15 a second, where
+    the screen draws 60): the guest's game would have to move it
+    itself between the host's words. The drag arrow over the
+    rewinder's door and the highlight on a tape in the tray are the
+    host's alone; a guest who joins in the middle of a return sees
+    the desk as it was before (its screen, the open case), not as
+    it is; a real press-hold-let-go drag has not been run on this
+    build; whatever the host does at the desk reaches a guest one
+    connection's delay later. (Not to be finished without the game:
+    a smooth glide means the guest's game moving the tape itself
+    every frame, and whether that looks right can only be seen.)
+  * STILL OPEN: handing a customer what they asked for was last run
+    before the change to how clicks travel (numbered, three copies,
+    and now done in order); not run again since. Needs the game: the
+    request is a zone only the host's game has, and what it makes of
+    a click cannot be faked faithfully.
+  * STILL OPEN: a guest does not see what the host sees of a request
+    - the ghost of the tape by the customer's hand, the "give" prompt
+    - only the customer's words. (New work, not a fix: the request is
+    the host's alone and would have to be drawn on the guest.)
+  * NOT THE MOD: a guest's copy crashed on 17 Nov (17:39) and twice
+    on 18 Nov. All three crash reports are the same, frame for frame,
+    inside UE4SS, and each came as a test script of mine registered a
+    timer with UE4SS while UE4SS was running its timers. Done on
+    purpose, the third such registration crashed a guest the same way
+    - with the "what you hold and what you look at" display switched
+    off. (My test timers also ended themselves, which the test did
+    not tell apart from where they were registered.) The mod does
+    neither: its timers are registered once, at start-up, outside
+    any timer, and never end. Its crash record had blamed that
+    display (it was on trial at the time) and switched it off; that
+    was wrong, and it is on again.
+  * STILL OPEN: the shelf bookkeeping has rare longer passes
+    (10-18 ms seen) that are not explained. Likely, not proven: the
+    "full" passes it makes after every correction and at every shelf
+    newly come to, which read all the tapes at once. rt.diag now
+    shows the longest full pass and the longest of the others apart,
+    so the next run in the game can tell. Bodies at machines were
+    looked at on the host's screen only.
+
+  * FIXED (reported on 1.9.4 with a screenshot): a guest carrying a
+    stack saw the counter say "1/10" and could get two tapes in the
+    main hand. Measured on two copies: the guest's game had two tapes
+    on the hand (the host had one in the hand, one in the stack), and
+    its own record of what is in the hand and the stack was empty.
+    The base game stacks tapes (right-click a tape with one in hand,
+    up to 10) and its counter reads that record. Now the guest's game
+    puts every tape on the same hand or stack place as the host, in
+    the same order, and takes the host's record of the hand and the
+    stack, so the counter, the mouse wheel and the next click work
+    as in the base game. Checked in the game: the broken state above
+    was put right by itself (counter 7/10, as on the host), and three
+    more pick-ups each ended with both games holding the same tapes in
+    the same order.
+  * FIXED: the mouse wheel (bring the next tape of the stack to the
+    hand) only turned the guest's own game. It now turns the host's
+    too. (In the game by script, see the top item; not with a real
+    wheel.)
+  * FIXED: for a second after a click, the guest's game put the tape
+    in hand INTO a full shelf slot (it never learns what the host's
+    slots hold), so cases overlapped until corrected. The guest's
+    game now fills its shelf slots from the tapes it can see lying in
+    them, so it answers a click as the host will. (Tested in the
+    mod's checks, not yet in the game.)
+  * FIXED (reported on 1.9.4 with a recording): a guest stacking and
+    putting away tapes saw one floating above a shelf, one on the
+    floor beside it and one crooked over a slot. The guest's own
+    game had put each down in its own place; the host put it
+    somewhere else, and the guest's game had not applied the host's
+    position (and nothing more is sent for a tape that lies still).
+    1.9.4 only checked whose hands a tape was in. Now a tape the
+    guest handled that lies more than a few cm from where the host
+    has it is moved to the host's place a moment after the click.
 
 
 CHANGES IN 1.9.4  -  machines, tapes and the till for guests.

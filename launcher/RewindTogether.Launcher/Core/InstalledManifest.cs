@@ -39,9 +39,23 @@ public sealed class InstalledManifest
     [System.Text.Json.Serialization.JsonExtensionData]
     public Dictionary<string, JsonElement>? Unknown { get; set; }
 
-    public static InstalledManifest Load(string path)
+    /// <param name="forChange">The caller will save the manifest again (install, uninstall, switch).
+    /// Then a file that exists but cannot be read right now (another program has it open) is an
+    /// IOException, not an empty list: saving that empty list would forget every installed mod.</param>
+    public static InstalledManifest Load(string path, bool forChange = false)
     {
         string? text = AtomicFile.TryReadShared(path);
+        if (text == null && forChange)
+        {
+            for (int i = 0; i < 10 && text == null && File.Exists(path); i++)
+            {
+                Thread.Sleep(100);
+                text = AtomicFile.TryReadShared(path);
+            }
+            if (text == null && File.Exists(path))
+                throw new IOException($"{Path.GetFileName(path)} (the list of installed mods) is in use by another program, " +
+                                      "so nothing was changed. Try again in a moment.");
+        }
         if (string.IsNullOrWhiteSpace(text)) return new InstalledManifest();
         try
         {

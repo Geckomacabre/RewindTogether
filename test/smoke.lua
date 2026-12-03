@@ -1226,11 +1226,41 @@ print("\n-- guest actions: guest to host --")
 local actions = {}
 Chan.onAction(function(pc, code, loc, rot) actions[#actions + 1] = { pc = pc, code = code, loc = loc, rot = rot } end)
 upSends = {}
-check("a guest sends an action with its camera",
-      Chan.sendAction(2, { X = 2075, Y = -1190, Z = 156 }, { Pitch = -9, Yaw = 180, Roll = 0 }) == 2,
-      ("only %d send(s)"):format(#upSends))
-check("the action rides in Roll, away from 0 and the legacy mark",
-      upSends[1] and math.abs(upSends[1].rot.Roll - 102) < 0.001, tostring(upSends[1] and upSends[1].rot.Roll))
+-- SEEN (17 Nov 2026, 1% loss): a guest's click the host never replayed. Both
+-- copies of a press left in the same frame - one packet. Now: one copy at
+-- once, two more in later frames, each press numbered so the host knows a
+-- late copy from a second press. (In a block: the main chunk is at Lua's
+-- limit of 200 locals.)
+do
+local sendClockWas = os.clock
+local sendT = sendClockWas()
+os.clock = function() return sendT end
+Chan._forgetActions()
+check("a guest sends an action with its camera: one copy at once",
+      Chan.sendAction(2, { X = 2075, Y = -1190, Z = 156 }, { Pitch = -9, Yaw = 180, Roll = 0 }) == 1 and #upSends == 1,
+      ("%d send(s) at once"):format(#upSends))
+check("the action rides in Roll, away from 0 and the legacy mark: the nearest whole number is the code",
+      upSends[1] and math.floor(upSends[1].rot.Roll + 0.5) == 102 and math.abs(upSends[1].rot.Roll - 102) <= 0.4,
+      tostring(upSends[1] and upSends[1].rot.Roll))
+Chan.pump()
+check("the other copies do not leave in the same frame", #upSends == 1 and Chan.hasWork() == true,
+      ("%d send(s)"):format(#upSends))
+sendT = sendT + 0.06
+Chan.pump()
+local afterSecond = #upSends
+sendT = sendT + 0.033
+Chan.pump()
+local afterNextFrame = #upSends
+sendT = sendT + 0.07
+Chan.pump()
+sendT = sendT + 0.5
+Chan.pump()
+check("they leave one at a time, in later frames: three copies in all, each the same",
+      afterSecond == 2 and afterNextFrame == 2 and #upSends == 3 and Chan.hasWork() == false
+      and upSends[3].rot.Roll == upSends[1].rot.Roll and upSends[2].loc.X == 2075,
+      ("%d, %d, then %d send(s)"):format(afterSecond, afterNextFrame, #upSends))
+os.clock = sendClockWas
+end
 check("the pitch rides too, in the casing the engine reads",
       upSends[1] and upSends[1].rot.pitch == -9 and upSends[1].rot.Pitch == -9,
       upSends[1] and ("pitch=%s Pitch=%s"):format(tostring(upSends[1].rot.pitch),
@@ -1238,12 +1268,283 @@ check("the pitch rides too, in the casing the engine reads",
 
 for _, s_ in ipairs(upSends) do upHook(rpcGuestPC, s_.loc, s_.rot) end
 Chan.pump()
-check("the host decodes it once (sent twice, unreliable)", #actions == 1 and actions[1].code == 2,
+check("the host decodes it once (three copies, unreliable)", #actions == 1 and actions[1].code == 2,
       ("%d action(s), code %s"):format(#actions, tostring(actions[1] and actions[1].code)))
+do
+    -- A copy held up on the way for two seconds is still that press, not a new one.
+    local clockWas = os.clock
+    local t = clockWas()
+    os.clock = function() return t + 2.0 end
+    upHook(rpcGuestPC, upSends[3].loc, upSends[3].rot)
+    Chan.pump()
+    os.clock = clockWas
+    check("a copy that arrives two seconds late is not a second press", #actions == 1, ("%d action(s)"):format(#actions))
+    -- The first copy lost on the way: the second is the press.
+    local lone = {}
+    upSends = lone
+    t = t + 30
+    os.clock = function() return t end
+    Chan._forgetActions()
+    Chan.sendAction(3, { X = 5, Y = 6, Z = 7 }, { Pitch = 1, Yaw = 2, Roll = 0 })
+    t = t + 0.06
+    Chan.pump()
+    check("(a second copy was sent)", #lone == 2, ("%d send(s)"):format(#lone))
+    if lone[2] then upHook(rpcGuestPC, lone[2].loc, lone[2].rot) end       -- lone[1] never arrives
+    Chan.pump()
+    os.clock = clockWas
+    check("a press whose first copy is lost on the way still reaches the host, once",
+          #actions == 2 and actions[2].code == 3 and actions[2].loc.X == 5,
+          ("%d action(s), code %s"):format(#actions, tostring(actions[2] and actions[2].code)))
+    table.remove(actions, 2)
+    -- MEASURED (18 Nov 2026, 10% loss): a press whose first two copies were
+    -- lost arrived late, on top of the next press of the same action - and
+    -- the old "within 40 ms is one press" rule dropped that one.
+    Chan._forgetActions()
+    local late, nextOne = {}, {}
+    t = t + 30
+    os.clock = function() return t end
+    upSends = late
+    Chan.sendAction(1, { X = 9, Y = 9, Z = 9 }, { Pitch = 0, Yaw = 0, Roll = 0 })
+    t = t + 0.06  Chan.pump()
+    t = t + 0.21  Chan.pump()
+    upSends = nextOne
+    Chan.sendAction(1, { X = 9, Y = 9, Z = 9 }, { Pitch = 0, Yaw = 0, Roll = 0 })     -- the next click, same aim
+    local before = #actions
+    if late[3] and nextOne[1] then
+        upHook(rpcGuestPC, late[3].loc, late[3].rot)            -- only the third copy of the first press arrives...
+        t = t + 0.01
+        upHook(rpcGuestPC, nextOne[1].loc, nextOne[1].rot)      -- ...ten milliseconds before the next press
+    end
+    Chan.pump()
+    os.clock = clockWas
+    check("a late copy of one press landing on top of the next press does not swallow it",
+          #late == 3 and #actions - before == 2, ("%d copies, %d press(es)"):format(#late, #actions - before))
+    for i = #actions, before + 1, -1 do table.remove(actions, i) end
+    Chan._forgetActions()
+    upSends = {}
+end
+do
+    -- A late copy is an OLD press. For a click it is still the click; for
+    -- the newest value of something (the wheel's count, a drag's camera, "I
+    -- got up") an older one heard after a newer one would put the host back.
+    local clockWas = os.clock
+    local t = clockWas() + 200
+    os.clock = function() return t end
+    Chan._forgetActions()
+    Chan.newestOnly(39)                               -- as carrysync.lua does for the wheel
+    local function press(code, yaw)
+        local got = {}
+        upSends = got
+        Chan.sendAction(code, { X = 0, Y = 0, Z = 0 }, { Pitch = 0, Yaw = yaw, Roll = 0 })
+        return got[1]
+    end
+    local older, newer = press(39, 3), press(39, 4)
+    local before = #actions
+    upHook(rpcGuestPC, newer.loc, newer.rot)          -- the newer count is heard first...
+    t = t + 0.25
+    upHook(rpcGuestPC, older.loc, older.rot)          -- ...the older one a quarter of a second late
+    Chan.pump()
+    check("of something's newest value, an older one heard after a newer one is dropped",
+          #actions - before == 1 and actions[#actions].rot.Yaw == 4,
+          ("%d action(s), yaw %s"):format(#actions - before, tostring(actions[#actions] and actions[#actions].rot.Yaw)))
+    local third = press(39, 5)
+    upHook(rpcGuestPC, third.loc, third.rot)
+    Chan.pump()
+    check("and the next one after it is acted on", #actions - before == 2 and actions[#actions].rot.Yaw == 5,
+          ("%d action(s)"):format(#actions - before))
+    for i = #actions, before + 1, -1 do table.remove(actions, i) end
+    local firstClick, secondClick = press(1, 10), press(1, 20)
+    upHook(rpcGuestPC, secondClick.loc, secondClick.rot)
+    t = t + 0.25
+    upHook(rpcGuestPC, firstClick.loc, firstClick.rot)
+    Chan.pump()
+    check("a click heard late, after a newer click, is still a click - and both are done in the order pressed",
+          #actions - before == 2 and actions[before + 1].rot.Yaw == 10 and actions[before + 2].rot.Yaw == 20,
+          ("%d action(s), yaw %s then %s"):format(#actions - before,
+              tostring(actions[before + 1] and actions[before + 1].rot.Yaw),
+              tostring(actions[before + 2] and actions[before + 2].rot.Yaw)))
+    -- A drag sample heard after the release that ended the drag (machines.lua names 14-16).
+    require("machines")
+    local sample, release = press(16, 30), press(15, 31)
+    local had = #actions
+    upHook(rpcGuestPC, release.loc, release.rot)
+    t = t + 0.25
+    upHook(rpcGuestPC, sample.loc, sample.rot)
+    Chan.pump()
+    check("a drag sample heard after the release that ended the drag is not replayed",
+          #actions - had == 1 and actions[#actions].code == 15, ("%d action(s)"):format(#actions - had))
+    for i = #actions, before + 1, -1 do table.remove(actions, i) end
+    -- REPORTED (18 Nov 2026): "the return desk is laggy". A drag's camera goes
+    -- thirty times a second, each sample once: the next is on its way before
+    -- a second copy of this one would be.
+    Chan._forgetActions()
+    local drag = {}
+    upSends = drag
+    Chan.sendAction(16, { X = 1, Y = 2, Z = 3 }, { Pitch = 0, Yaw = 5, Roll = 0 }, true)
+    t = t + 0.5
+    Chan.pump()
+    check("a drag's sample is sent once, with no later copies", #drag == 1 and Chan.hasWork() == false,
+          ("%d send(s)"):format(#drag))
+    -- Thirty samples a second, numbered, would run through half the round of
+    -- numbers in half a second: after a gap that long the let-go would read
+    -- as an old press and be dropped. They travel under the last press's number.
+    Chan._forgetActions()
+    local stream = {}
+    upSends = stream
+    Chan.sendAction(1, { X = 0, Y = 0, Z = 0 }, { Pitch = 0, Yaw = 0, Roll = 0 })           -- the press
+    for i = 1, 40 do Chan.sendAction(16, { X = 0, Y = 0, Z = 0 }, { Pitch = 0, Yaw = i, Roll = 0 }, true) end
+    Chan.sendAction(15, { X = 0, Y = 0, Z = 0 }, { Pitch = 0, Yaw = 99, Roll = 0 })         -- the let-go
+    local had = #actions
+    upHook(rpcGuestPC, stream[1].loc, stream[1].rot)
+    upHook(rpcGuestPC, stream[2].loc, stream[2].rot)                                        -- one sample, then a gap:
+    upHook(rpcGuestPC, stream[41].loc, stream[41].rot)                                      -- the last sample...
+    upHook(rpcGuestPC, stream[42].loc, stream[42].rot)                                      -- ...and the let-go
+    upHook(rpcGuestPC, stream[30].loc, stream[30].rot)                                      -- a sample held up on the way
+    Chan.pump()
+    check("after a gap in a drag the last samples and the let-go are still heard - and a sample after the let-go is not",
+          #stream == 42 and #actions - had == 4 and actions[#actions].code == 15,
+          ("%d sent, %d heard, last code %s"):format(#stream, #actions - had, tostring(actions[#actions] and actions[#actions].code)))
+    for i = #actions, had + 1, -1 do table.remove(actions, i) end
+    -- The button held with the camera still: every sample is the same six
+    -- numbers, and every one of them is heard (the cursor's own event runs
+    -- on each frame the button is down).
+    Chan._forgetActions()
+    local still = {}
+    upSends = still
+    Chan.sendAction(1, { X = 0, Y = 0, Z = 0 }, { Pitch = 0, Yaw = 0, Roll = 0 })
+    for _ = 1, 5 do Chan.sendAction(16, { X = 7, Y = 7, Z = 7 }, { Pitch = -10, Yaw = 45, Roll = 0 }) end
+    had = #actions
+    for i = 2, 6 do upHook(rpcGuestPC, still[i].loc, still[i].rot) end
+    Chan.pump()
+    check("samples of a drag from a camera that has not moved are all heard, not taken for copies",
+          #still == 6 and #actions - had == 5, ("%d sent, %d heard"):format(#still, #actions - had))
+    for i = #actions, had + 1, -1 do table.remove(actions, i) end
+    local MirrorFast = require("mirror")
+    local busyBefore = MirrorFast.busy()
+    MirrorFast.poke()
+    check("while a guest's drag is replayed the host looks at the moving parts on every pass of the fast pump",
+          busyBefore == false and MirrorFast.busy() == true)
+    t = t + 1.0
+    check("and stops doing so a moment after the drag's last word", MirrorFast.busy() == false)
+    os.clock = clockWas
+    Chan._forgetActions()
+    upSends = {}
+end
+do
+    -- IN THE ORDER THEY WERE PRESSED (rpcchan.lua). STILL OPEN in 1.9.5 as
+    -- first written: when the first two copies of a click were lost, its third
+    -- came a quarter of a second late, and a click made in between was done
+    -- first. The host now holds a press back while the one before it is missing.
+    local clockWas = os.clock
+    local t = clockWas() + 400
+    os.clock = function() return t end
+    Chan._forgetActions()
+    local O = { got = {} }
+    function O.press(code, yaw)
+        local got = {}
+        upSends = got
+        Chan.sendAction(code, { X = 1, Y = 1, Z = 1 }, { Pitch = 0, Yaw = yaw, Roll = 0 })
+        t = t + 0.06  Chan.pump()
+        t = t + 0.25  Chan.pump()
+        t = t - 0.31                       -- (the copies are made; back to the moment of the press)
+        return got
+    end
+    function O.heard(from) local out = {} for i = from + 1, #actions do out[#out + 1] = actions[i].rot.Yaw end return table.concat(out, ",") end
+    -- A press acted on first: the order goes on from it, as in a session.
+    local first = O.press(1, 1)
+    upHook(rpcGuestPC, first[1].loc, first[1].rot)
+    Chan.pump()
+    local before = #actions
+    local take, put = O.press(1, 2), O.press(2, 3)        -- a pick-up, then a put-away
+    check("(three copies of each press)", #take == 3 and #put == 3, ("%d and %d"):format(#take, #put))
+    upHook(rpcGuestPC, put[1].loc, put[1].rot)            -- the put-away arrives; the pick-up's first two copies were lost
+    Chan.pump()
+    check("a press whose predecessor has not arrived is held back, not done first",
+          #actions == before and Chan.hasWork() == true, "done at once: " .. O.heard(before))
+    t = t + 0.25
+    upHook(rpcGuestPC, take[3].loc, take[3].rot)          -- the pick-up's third copy, a quarter of a second late
+    Chan.pump()
+    check("when it arrives both are done, in the order pressed",
+          #actions - before == 2 and actions[before + 1].rot.Yaw == 2 and actions[before + 2].rot.Yaw == 3,
+          "heard " .. O.heard(before))
+    check("and nothing is left held", Chan.hasWork() == false, "still held")
+
+    -- A press lost altogether: the one after it waits HOLD_FOR, then goes.
+    before = #actions
+    local lost, after = O.press(1, 4), O.press(1, 5)
+    upHook(rpcGuestPC, after[1].loc, after[1].rot)
+    Chan.pump()
+    t = t + 0.3  Chan.pump()
+    check("(still waiting for it 0.3 s on)", #actions == before, "heard " .. O.heard(before))
+    t = t + 0.15  Chan.pump()
+    check("a press whose predecessor never comes is done 0.4 s after it arrived",
+          #actions - before == 1 and actions[#actions].rot.Yaw == 5, "heard " .. O.heard(before))
+    upHook(rpcGuestPC, lost[3].loc, lost[3].rot)          -- and then the lost one turns up after all
+    Chan.pump()
+    check("one that turns up after that is behind a press already done: dropped, not done out of order",
+          #actions - before == 1 and Chan.stats().late >= 1, "heard " .. O.heard(before))
+    check("and the next press after that is done at once", (function()
+        local n = O.press(1, 6)
+        upHook(rpcGuestPC, n[1].loc, n[1].rot)
+        Chan.pump()
+        return actions[#actions].rot.Yaw == 6
+    end)(), "heard " .. O.heard(before))
+
+    -- A drag: the button's press, its first two copies lost, and its samples
+    -- (sent once, under the press's number) arriving first. The cursor must
+    -- hear the button go down before it hears it held.
+    before = #actions
+    local down = O.press(1, 10)
+    local samples = {}
+    for i = 1, 5 do
+        upSends = {}
+        Chan.sendAction(16, { X = 1, Y = 1, Z = 1 }, { Pitch = 0, Yaw = 10 + i, Roll = 0 }, true)
+        samples[i] = upSends[1]
+    end
+    for i = 1, 3 do upHook(rpcGuestPC, samples[i].loc, samples[i].rot) t = t + 0.03 Chan.pump() end
+    check("a drag's samples whose press has not arrived wait for it", #actions == before, "heard " .. O.heard(before))
+    upHook(rpcGuestPC, down[3].loc, down[3].rot)
+    upHook(rpcGuestPC, samples[4].loc, samples[4].rot)
+    Chan.pump()
+    check("the press first, then its samples in the order they were sent",
+          O.heard(before) == "10,11,12,13,14", "heard " .. O.heard(before))
+    -- The wait is counted from the first thing held, never put off by the
+    -- samples that keep coming (thirty a second).
+    before = #actions
+    local gone = O.press(1, 20)
+    local _ = gone
+    local t0 = t
+    for i = 1, 20 do
+        upSends = {}
+        Chan.sendAction(16, { X = 1, Y = 1, Z = 1 }, { Pitch = 0, Yaw = 20 + i * 0.01, Roll = 0 }, true)
+        upHook(rpcGuestPC, upSends[1].loc, upSends[1].rot)
+        t = t + 0.03
+        Chan.pump()
+    end
+    check("samples arriving all the while do not put the wait off: they go 0.4 s after the first was held",
+          #actions - before == 20 and t - t0 >= 0.4, ("%d heard after %.2f s"):format(#actions - before, t - t0))
+
+    -- A press whose first copy could not be sent gives its number back: the
+    -- next press is the next number, and the host waits for nothing.
+    before = #actions
+    local okSend = hostPC.ServerSetSpectatorLocation
+    hostPC.ServerSetSpectatorLocation = function() error("not now") end
+    local refused = Chan.sendAction(1, { X = 1, Y = 1, Z = 1 }, { Pitch = 0, Yaw = 30, Roll = 0 })
+    hostPC.ServerSetSpectatorLocation = okSend
+    local nextOne = O.press(1, 31)
+    upHook(rpcGuestPC, nextOne[1].loc, nextOne[1].rot)
+    Chan.pump()
+    check("a press that could not be sent uses up no number: the next one is done at once",
+          refused == 0 and #actions - before == 1 and actions[#actions].rot.Yaw == 31, "heard " .. O.heard(before))
+    for i = #actions, 2, -1 do table.remove(actions, i) end
+    os.clock = clockWas
+    Chan._forgetActions()
+    upSends = {}
+end
 check("the camera survives the trip", actions[1] and actions[1].loc.X == 2075 and actions[1].rot.Yaw == 180,
       "location or rotation mangled")
 -- Two real clicks a tenth of a second apart (counting change out of the
--- drawer) are two presses, each still sent twice.
+-- drawer) are two presses: same action, same aim, different numbers.
 do
     local clockWas = os.clock
     local t = clockWas() - 10         -- behind: a later section's first click must not look like a repeat
@@ -1474,6 +1775,45 @@ hudTicks(HudA, 3, 1.0)
 check("without an armed stand-in the pawn is left alone", #holdCalls == 2, ("%d call(s)"):format(#holdCalls))
 dll.reply = 1
 hudTicks(HudA, 3, 1.0)                -- re-armed by the check
+-- REPORTED (2 Dec 2026, the user playing a guest: "so broken"), MEASURED with
+-- a per-frame recorder: the host's answer to a take moves two tapes, each by
+-- itself - the one in hand onto the stack, the new one into the hand - and in
+-- between the hand socket is empty. This emptied the guest's hand 67 ms after
+-- every take, and its own game took the next click for an empty-handed one.
+do
+    local CS = require("carrysync")
+    local clockWas, t = os.clock, 5000
+    os.clock = function() return t end
+    hudTicks(HudA, 1, 1.0)
+    local n0 = #holdCalls
+    local inHand = myPawn["Object Hold"]
+    CS.pressed()
+    handChildren[1] = nil
+    t = t + 0.3
+    hudTicks(HudA, 2, 0.3)
+    check("a press on its way: an emptied hand socket does not empty the guest's hand",
+          #holdCalls == n0 and myPawn["Object Hold"] == inHand, ("%d call(s)"):format(#holdCalls - n0))
+    local nextTape = H.spawn("videotape_C", {})
+    handChildren[1] = H.obj("SceneComponent", { __isActor = false, GetOwner = function() return nextTape end })
+    t = t + 0.3
+    hudTicks(HudA, 1, 0.3)
+    check("nor does another tape there swap what this game has in hand", #holdCalls == n0,
+          ("%d call(s)"):format(#holdCalls - n0))
+    t = t + 2.0
+    hudTicks(HudA, 1, 1.0)
+    check("once the host's answer has had time, the hand is the host's",
+          #holdCalls == n0 + 1 and holdCalls[#holdCalls].obj == nextTape, ("%d call(s)"):format(#holdCalls - n0))
+    -- An empty hand here and a tape there: filled at once, press or not.
+    myPawn["Object Hold"] = nil
+    CS.pressed()
+    t = t + 0.1
+    hudTicks(HudA, 1, 0.3)
+    check("but an empty hand is filled from the socket at once, even right after a press",
+          #holdCalls == n0 + 2 and holdCalls[#holdCalls].obj == nextTape, ("%d call(s)"):format(#holdCalls - n0))
+    t = -1e9
+    CS.pressed()                       -- as if this guest had never pressed
+    os.clock = clockWas
+end
 myPawn["AttachObject Socket"], myPawn["Set Object Hold"], myPawn["Object Hold"] = nil, nil, nil
 H.world.objects["videotape_C"] = nil
 
@@ -2123,6 +2463,16 @@ for name, fn in pairs(H.commands) do
     local okc, errc = pcall(fn, name, {}, nil)
     check(name, okc, errc)
 end
+-- 1.9.5's carrying and till-money lines were written but shown nowhere: the
+-- in-game checks read them from rt.diag. (A function: 200 locals.)
+;(function()
+    local lines = {}
+    H.commands["rt.diag"]("rt.diag", {}, { Log = function(_, t) lines[#lines + 1] = t end })
+    local all = table.concat(lines, "\n")
+    check("rt.diag shows the carrying and the guest's till-money lines",
+          all:find("Carrying:", 1, true) ~= nil and all:find("Till money (guest):", 1, true) ~= nil,
+          ("%d line(s)"):format(#lines))
+end)()
 
 -- ------------------------------------- 10. finding things without walking --
 
@@ -2732,6 +3082,28 @@ local till = H.spawn("MembershipMachine_C", {
 })
 seller["Current Tool in hand"] = 0
 seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"] = function() end
+-- MEASURED (17 Nov 2026): a guest's click on a customer at the counter began
+-- the talk AND put the guest on the register, which its own game was not on.
+-- The same aim at the till, but the click lands on a customer - or on what a
+-- customer asked for: no till. (VERSION.txt 1.9.5 had this "not in the mod's
+-- checks either".) A function of its own: the main chunk is at 200 locals.
+;(function()
+    local savedTest = seller["Look At Test"]
+    -- (Each aimed a hair apart: one guest's same press, same aim, same number
+    -- inside 3 s is a copy to rpcchan.lua - a real guest's presses are numbered.)
+    for i, cls in ipairs({ "AI_Client_Character_C", "Request-QuestZone_C" }) do
+        local who = H.obj(cls, { K2_GetActorLocation = function() return { X = 1600, Y = -1560, Z = 95 } end })
+        seller["Look At Test"] = function(self) self["ref Object Look At"] = who end
+        UE.beginFrame()
+        later()
+        upHook(rpcGuestPC, { X = 1470, Y = -1660, Z = 152 }, UE.rotArg({ Pitch = -12 - i * 0.1, Yaw = 31, Roll = 101 }))
+        Chan.pump()
+        check("a guest's click on " .. cls .. " standing at the till does not put that guest on the register",
+              till["Player In Checkout Mode"] == false and #tillCalls == 0, table.concat(tillCalls, ", "))
+    end
+    seller["Look At Test"] = savedTest
+    seller["ref Object Look At"] = nil
+end)()
 UE.beginFrame()
 later()
 upHook(rpcGuestPC, { X = 1470, Y = -1660, Z = 152 }, UE.rotArg({ Pitch = -12, Yaw = 31, Roll = 101 }))
@@ -2817,6 +3189,112 @@ do
     UE.beginFrame()
 end
 
+-- The click itself (17 Nov 2026). Keys are polled, and the poll finds a press
+-- a frame or two after the game acted on it - or, for a short click across a
+-- long frame, not at all. Each press is sent from the game's own input event
+-- instead (a hook, on the game thread, with the press), aimed from the pawn's
+-- Camera as its own trace saw it; the poll does not send it again.
+do
+    local Chan2 = require("rpcchan")
+    local savedSend = Chan2.sendAction
+    local sends = {}
+    Chan2.sendAction = function(code, loc, rot) sends[#sends + 1] = { code = code, loc = loc, rot = rot } return 2 end
+    local savedPawn, savedCam = hostPC.Pawn, hostPC.PlayerCameraManager
+    local savedTills = H.world.objects["MembershipMachine_C"]
+    H.world.objects["MembershipMachine_C"] = nil
+    local cam = H.obj("CameraComponent", { __isActor = false,
+        K2_GetComponentLocation = function() return { X = 890, Y = -1250, Z = 152 } end,
+        K2_GetComponentRotation = function() return { Pitch = -30, Yaw = 180, Roll = 0 } end })
+    local gp = H.obj("Player_Character_C", { Camera = cam, GetAddress = function() return 0x7d10 end })
+    hostPC.Pawn = gp
+    hostPC.PlayerCameraManager = H.obj("PlayerCameraManager", { __isActor = false,
+        GetAddress = function() return 0x7e10 end,
+        GetCameraLocation = function() return { X = 895, Y = -1250, Z = 152 } end,     -- the view two frames on
+        GetCameraRotation = function() return { Pitch = -30, Yaw = 174, Roll = 0 } end })
+    local EV = "/Game/VideoStore/core/pawn/Player_Character.Player_Character_C:"
+            .. "InpActEvt_Input_Secondary-Trigger_K2Node_EnhancedInputActionEvent_23"
+    H.staticObjects[EV] = H.obj("Function", { __isActor = false, GetAddress = function() return 0x9230 end })
+    UE._resetLookups()
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+    UE.beginFrame()
+    GuestInput2._hookEvents()
+    local hook = H.hooks[EV]
+    check("a guest's game is listened to at its own input events", type(hook) == "function", type(hook))
+    local realClock = os.clock
+    local t0 = realClock()
+    os.clock = function() return t0 end
+    if hook then hook({ get = function() return gp end }) end
+    check("a press is sent with the game's own event, aimed from the pawn's Camera (where its trace starts)",
+          #sends == 1 and sends[1].code == 2 and sends[1].loc.X == 890 and sends[1].rot.Yaw == 180,
+          ("%d send(s), X %s"):format(#sends, tostring(sends[1] and sends[1].loc.X)))
+    -- MEASURED with a real mouse: the game fires the event on every frame the
+    -- button is down. The frames after the first are the same press.
+    local KSL_PATH = "/Script/Engine.Default__KismetSystemLibrary"
+    local savedKsl = H.staticObjects[KSL_PATH]
+    local ksl = savedKsl or H.obj("KismetSystemLibrary", { __isActor = false })
+    local savedFrameCount, frameNo, frameAsks = ksl.GetFrameCount, 1000, 0
+    ksl.GetFrameCount = function() frameAsks = frameAsks + 1 return frameNo end
+    H.staticObjects[KSL_PATH] = ksl
+    UE._resetLookups()
+    UE.beginFrame()
+    GuestInput2._forgetPresses()
+    sends = {}
+    -- A frame is 16 ms of the clock, and the button's three events fire in it
+    -- one after another.
+    local function frame(n)
+        frameNo = n
+        os.clock = function() return t0 + 10 + (n - 1000) * 0.016 end
+        for _ = 1, 3 do hook({ get = function() return gp end }) end
+    end
+    if hook then for f = 1000, 1012 do frame(f) end end
+    check("the game's event firing on every frame the button is down is one press, sent once",
+          #sends == 1, ("%d send(s) for 39 firings"):format(#sends))
+    check("and the frame is asked for once a frame, not at each of its three firings",
+          frameAsks == 13, ("%d ask(s) in 13 frames"):format(frameAsks))
+    -- A frame that takes a third of a second while the button is down is still
+    -- the same press: frames tell, not the clock.
+    if hook then
+        frameNo = 1013
+        os.clock = function() return t0 + 10.6 end
+        hook({ get = function() return gp end })
+    end
+    check("a long frame while the button is down is not a second press", #sends == 1, ("%d send(s)"):format(#sends))
+    if hook then
+        frameNo = 1020                                     -- let go, pressed again
+        os.clock = function() return t0 + 10.72 end
+        hook({ get = function() return gp end })
+    end
+    check("and the next press, after frames without it, is sent", #sends == 2, ("%d send(s)"):format(#sends))
+    ksl.GetFrameCount = savedFrameCount
+    H.staticObjects[KSL_PATH] = savedKsl
+    UE._resetLookups()
+    UE.beginFrame()
+    GuestInput2._forgetPresses()
+    sends = {}
+    os.clock = function() return t0 end
+    if hook then hook({ get = function() return gp end }) end
+    os.clock = function() return t0 + 0.04 end
+    GuestInput2._onPress(2)                       -- the key poll finds the same press
+    check("the key poll does not send that press again", #sends == 1, ("%d send(s)"):format(#sends))
+    os.clock = function() return t0 + 1.0 end
+    GuestInput2._onPress(2)                       -- a press with no event of the pawn's
+    check("a press no event made is still sent by the poll, from the view",
+          #sends == 2 and sends[2].loc.X == 895, ("%d send(s), X %s"):format(#sends, tostring(sends[2] and sends[2].loc.X)))
+    local other = H.obj("Player_Character_C", { Camera = cam, GetAddress = function() return 0x7d20 end })
+    os.clock = function() return t0 + 2.0 end
+    GuestInput2._forgetPresses()
+    if hook then hook({ get = function() return other end }) end
+    check("another pawn's event is not this guest's press", #sends == 2, ("%d send(s)"):format(#sends))
+    os.clock = realClock
+    H.staticObjects[EV] = nil
+    Chan2.sendAction = savedSend
+    hostPC.Pawn, hostPC.PlayerCameraManager = savedPawn, savedCam
+    H.world.objects["MembershipMachine_C"] = savedTills
+    H.theWorld.NetDriver.ServerConnection = nil
+    UE._resetLookups()
+    UE.beginFrame()
+end
+
 -- The cash drawer: on the host it slid open, on a guest it stayed shut.
 local hostCo = H.spawn("CheckOut_C", { ["Checkout Draw is open"] = true, ["User can close the Cash Drawer"] = false,
     ["Actual Payback"] = 0, ["Money receive"] = 2500, ["Money to Payback"] = 400, ["Total of bill"] = 2100 })
@@ -2832,8 +3310,17 @@ check("the host's cash drawer goes to the guests", tillMsg ~= nil and tillMsg:fi
 local drawerComp = H.obj("SceneComponent", { __isActor = false,
     K2_SetRelativeLocation = function(self, v) self.rel = v end })
 local refreshed = 0
+H.dr = { bill5 = H.obj("Money_5bucks_C", { ["can be Interact with"] = false }),
+    coin25 = H.obj("Money_25pennies_C", { ["can be Interact with"] = false }), played = {}, labels = {} }
+H.dr.audio = function(name) return H.obj("AudioComponent", { __isActor = false,
+    Play = function() H.dr.played[#H.dr.played + 1] = name end }) end
 local guestCo = H.obj("CheckOut_C", { ["Checkout Draw is open"] = false, ["cash drawer"] = drawerComp,
-    ["Refresh Display"] = function() refreshed = refreshed + 1 end })
+    ["Refresh Display"] = function() refreshed = refreshed + 1 end,
+    ["Array Money Base ref"] = { ForEach = function(_, fn)
+        for i, m in ipairs({ H.dr.bill5, H.dr.coin25 }) do fn(i, { get = function() return m end }) end
+    end },
+    ["Toggle Widge 3D Text Visiblity"] = function(_, v) H.dr.labels[#H.dr.labels + 1] = v end,
+    ["Audio_Drawer-Open"] = H.dr.audio("open"), ["Audio_Drawer-Close"] = H.dr.audio("close") })
 H.world.objects["CheckOut_C"] = { guestCo }
 H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
 UE.beginFrame()
@@ -2844,6 +3331,20 @@ check("the guest's drawer opens where the host's is, with the same numbers",
       and guestCo["Money to Payback"] == 400 and guestCo["Money receive"] == 2500 and refreshed == 1,
       ("open=%s Y=%s due=%s refreshed=%d"):format(tostring(guestCo["Checkout Draw is open"]),
        tostring(drawerComp.rel and drawerComp.rel.Y), tostring(guestCo["Money to Payback"]), refreshed))
+check("with it the guest's own bills and coins can be clicked, their labels show, and the drawer's own sound plays once",
+      H.dr.bill5["can be Interact with"] == true and H.dr.coin25["can be Interact with"] == true and H.dr.labels[1] == true
+      and #H.dr.played == 1 and H.dr.played[1] == "open",
+      ("bill %s coin %s labels %s played %s"):format(tostring(H.dr.bill5["can be Interact with"]),
+       tostring(H.dr.coin25["can be Interact with"]), tostring(H.dr.labels[1]), table.concat(H.dr.played, ",")))
+H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, tillMsg or "")
+Chan.pump()
+check("the same word again plays nothing more", #H.dr.played == 1, table.concat(H.dr.played, ","))
+H.dr.shut = (tillMsg or ""):gsub("o=1", "o=0")
+H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, H.dr.shut)
+Chan.pump()
+check("the host's drawer shut: the guest's money is not clickable, and the close sound plays",
+      H.dr.bill5["can be Interact with"] == false and H.dr.played[2] == "close" and #H.dr.played == 2,
+      ("bill %s played %s"):format(tostring(H.dr.bill5["can be Interact with"]), table.concat(H.dr.played, ",")))
 H.theWorld.NetDriver.ServerConnection = nil
 H.world.objects["CheckOut_C"] = nil
 UE.beginFrame()
@@ -2902,9 +3403,15 @@ do
         K2_GetActorLocation = function() return { X = 2000, Y = 0, Z = 90 } end,
         ["Toggle Machine"] = function() calls[#calls + 1] = "screen machine toggled" end })
     local cursors = {}
+    -- Another machine two metres from the desk, with a cursor it keeps for good.
+    -- (Kept on tables already here: the main chunk is at Lua's limit of 200 locals.)
+    handed.pop = {}
+    cursors.popMachine = H.obj("PopcornMachine_C", { ["In Machine Mode"] = false,
+        K2_GetActorLocation = function() return { X = 1100, Y = -400, Z = 90 } end })
     local savedFindAll, savedSellerAt = UE.findAll, seller.K2_GetActorLocation
+    Machines._forgetPlaces()
     UE.findAll = function(short)
-        if short == "MachineActor_C" then return { desk, screenMachine } end
+        if short == "MachineActor_C" then return { desk, screenMachine, cursors.popMachine } end
         if short == "Cursor-Movement_Distance_C" then return cursors end
         return savedFindAll(short)
     end
@@ -2957,11 +3464,18 @@ do
             if on then self["ref As Player Character"] = seller end     -- as the guest: player 0 is the guest
         end })
     cursors[2] = hostCur
+    -- MEASURED (18 Nov 2026): a guest at the return desk was handed the POPCORN
+    -- machine's cursor, 3.3 m away - anything within 4 m was taken.
+    cursors[3] = H.obj("Cursor-Movement_Distance_C", { ["ref As Player Character"] = hostPC.Pawn,
+        K2_GetActorLocation = function() return { X = 1150, Y = -400, Z = 100 } end,
+        ["Toggle Input"] = function(_, on) handed.pop[#handed.pop + 1] = tostring(on) end })
     UE.beginFrame()
     GuestInput2.tickHost()
     check("a drag cursor the guest's machine gave the host is handed to the guest",
           handed[1] == "false" and handed[2] == "true" and hostCur["ref As Player Character"] == seller,
           table.concat(handed, ", "))
+    check("another machine's cursor, though within reach of the guest's, is left with the host",
+          #handed.pop == 0, table.concat(handed.pop, ", "))
 
     -- A machine worked with the mouse pointer: its UI is the guest's own.
     calls = {}
@@ -2969,6 +3483,8 @@ do
     check("getting up on the guest gets them up on the host, the same way",
           desk["In Machine Mode"] == false and calls[1] == "toggle false" and calls[2] == "stop out"
           and calls[3] == "finish out" and Machines._seated()[guestKey] == nil, table.concat(calls, ", "))
+    check("and the cursor it was handed goes back to the host's player: off as the guest, on again as the host",
+          handed[3] == "false" and handed[4] == "true" and #handed == 4 and #handed.pop == 0, table.concat(handed, ", "))
     calls = {}
     send(114, 1, { X = 2000, Y = 0, Z = 90 })
     check("a machine worked with the mouse pointer is left to the guest's own screen",
@@ -2983,6 +3499,39 @@ do
     check("a seated guest not heard from for 10 s is got up on the host",
           desk["In Machine Mode"] == false and calls[1] == "toggle false" and Machines._seated()[guestKey] == nil,
           table.concat(calls, ", "))
+
+    -- A guest who LEAVES while seated, in the middle of a drag (found reading
+    -- the code, 2 Dec 2026): the machine was freed, but its cursor kept the
+    -- departed guest as its player - and its drag running - so the host
+    -- could not drag there again. (Tables, not locals: the main chunk is at
+    -- Lua's limit of 200 locals.)
+    send(114, 1)
+    cursors.left = H.obj("Cursor-Movement_Distance_C", { ["ref As Player Character"] = seller, ["Started Testing"] = true,
+        ["Initial-Collision"] = H.obj("BoxComponent", { __isActor = false,
+            SetCollisionEnabled = function(self, v) self.col = v end }),
+        K2_GetActorLocation = function() return { X = 905, Y = -395, Z = 100 } end,
+        ["End Trace distance Fct"] = function(self, done) self.ended = done self["Started Testing"] = false end,
+        ["Toggle Input"] = function(self, on) self.toggled = on self["ref As Player Character"] = hostPC.Pawn end })
+    cursors.popLeft = H.obj("Cursor-Movement_Distance_C", { ["ref As Player Character"] = seller,
+        K2_GetActorLocation = function() return { X = 1150, Y = -400, Z = 100 } end,
+        ["Toggle Input"] = function(self, on) self.toggled = on end })
+    cursors[#cursors + 1] = cursors.left
+    cursors[#cursors + 1] = cursors.popLeft
+    cursors.pawnWas, rpcGuestPC.Pawn = rpcGuestPC.Pawn, nil        -- gone: no pawn, and soon no controller
+    UE.beginFrame()
+    GuestInput2.tickHost()
+    check("a guest who leaves while seated: the machine is freed and its cursor goes back to the host",
+          desk["In Machine Mode"] == false and Machines._seated()[guestKey] == nil and cursors.left.toggled == true
+          and cursors.left["ref As Player Character"] == hostPC.Pawn,
+          ("machine mode %s, toggled %s"):format(tostring(desk["In Machine Mode"]), tostring(cursors.left.toggled)))
+    check("its drag, left running, is ended as cancelled and the cursor can be clicked again",
+          cursors.left.ended == false and cursors.left["Started Testing"] == false and cursors.left["Initial-Collision"].col == 3,
+          ("ended %s, collision %s"):format(tostring(cursors.left.ended), tostring(cursors.left["Initial-Collision"].col)))
+    check("another machine's cursor is not touched", cursors.popLeft.toggled == nil, tostring(cursors.popLeft.toggled))
+    rpcGuestPC.Pawn = cursors.pawnWas
+    ;(function()     -- (a loop's own locals would go past the 200 as well)
+        for i = #cursors, 1, -1 do if cursors[i] == cursors.left or cursors[i] == cursors.popLeft then table.remove(cursors, i) end end
+    end)()
 
     UE.findAll, seller.K2_GetActorLocation = savedFindAll, savedSellerAt
     Machines.reset()
@@ -3423,6 +3972,11 @@ local payer = H.spawn("AI_Client_Character_C", {
     ["Current Task"] = 4, ["Sub Task"] = 1, ["Pick Up Level"] = 0, ["Has Basket"] = false,
     ["Is Holding something"] = false, ["Current Emotion"] = 0, ["Money Stash"] = stash,
     K2_GetActorLocation = function() return { X = 1700, Y = -1500, Z = 90 } end })
+local payerMesh = H.obj("SkeletalMeshComponent", { __isActor = false, VisibilityBasedAnimTickOption = 1 })
+payer.Mesh = payerMesh
+local walkerMesh = H.obj("SkeletalMeshComponent", { __isActor = false, VisibilityBasedAnimTickOption = 1 })
+H.spawn("AI_Client_Character_C", { ["Current Task"] = 2, Mesh = walkerMesh,
+    K2_GetActorLocation = function() return { X = 900, Y = -1500, Z = 90 } end })
 H.theWorld.NetDriver.ServerConnection = nil
 UE._resetLookups()
 UE.beginFrame()
@@ -3430,6 +3984,10 @@ NpcSync.tickHost(5000.0)
 check("the host makes the cash a customer holds out replicate - SetReplicates first",
       stash.bReplicates == true and stash.setWhileOff == true,
       ("bReplicates=%s set while off=%s"):format(tostring(stash.bReplicates), tostring(stash.setWhileOff)))
+check("off the host's screen, the paying customer's bones are refreshed too (the cash where the guest sees it)",
+      payerMesh.VisibilityBasedAnimTickOption == 0 and walkerMesh.VisibilityBasedAnimTickOption == 1,
+      ("payer %s, a customer holding no money %s"):format(tostring(payerMesh.VisibilityBasedAnimTickOption),
+                                                           tostring(walkerMesh.VisibilityBasedAnimTickOption)))
 local npcWire = nil
 for _, w in ipairs(sentStrings) do
     if w:find("|npcs|", 1, true) then npcWire = w end
@@ -3580,7 +4138,7 @@ UE.beginFrame()
 GuestInput4.tickGuest()
 local sentTurn = upSends[#upSends]
 check("a turn of the furniture goes to the host as action 10",
-      #upSends > upBefore and sentTurn and math.abs(UE.field(sentTurn.rot, "Roll") - 110) < 0.01
+      #upSends > upBefore and sentTurn and math.floor(UE.field(sentTurn.rot, "Roll") + 0.5) == 110
       and math.abs(UE.field(sentTurn.rot, "Yaw") - 180) < 0.01,
       sentTurn and ("roll %s yaw %s"):format(tostring(UE.field(sentTurn.rot, "Roll")),
                                              tostring(UE.field(sentTurn.rot, "Yaw"))) or "nothing sent")
@@ -3921,6 +4479,87 @@ H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, hide or "")
 Chan.pump()
 check("and when the host's NPC drops it, the guest's does too", shown[3] == "hide", table.concat(shown, ", "))
 
+-- A customer handed a tape puts it in their basket on the host; the basket is
+-- each game's own (it does not replicate), so on a guest the tape came loose
+-- and hung in the air. The guest puts it in its own copy of that basket.
+H.world.objects["AI_Client_Character_C"] = {}
+local attached = {}
+local container = H.obj("Shelve_Container_C", { __isActor = false })
+local basketActor = H.obj("Basket_C", { Shelve_Container = container })
+local customer
+local handComp = H.obj("SceneComponent", { __isActor = false, AttachSocketName = FName("hand_rSocket") })
+local tapeRoot = H.obj("SceneComponent", { __isActor = false, AttachSocketName = FName("hand_rSocket") })
+local tape = H.obj("videotape_C", { RootComponent = tapeRoot, ["can be Interact with"] = true, bHidden = false })
+tape.K2_AttachToComponent = function(self, comp, socket, a, b, c, weld)
+    attached[#attached + 1] = { comp = comp, rule = a, scale = c }
+    tapeRoot.AttachParent = comp
+    tapeRoot.AttachSocketName = FName("None")
+    return true
+end
+handComp.GetOwner = function() return tape end
+local bodyPart = H.obj("SceneComponent", { __isActor = false, AttachSocketName = FName("hand_rSocket") })
+customer = H.spawn("AI_Client_Character_C", { Role = 1,
+    basket = H.obj("ChildActorComponent", { __isActor = false, ChildActor = basketActor }),
+    K2_GetActorLocation = function() return { X = 1600, Y = -1250, Z = 90 } end })
+bodyPart.GetOwner = function() return customer end
+local mesh = H.obj("SkeletalMeshComponent", { __isActor = false, AttachChildren = { bodyPart, handComp } })
+customer.Mesh = mesh
+tapeRoot.AttachParent = mesh
+UE.beginFrame()
+NpcSync._basketPass()
+check("a guest notes the tape in a customer's hand (not the customer's own parts)",
+      NpcSync._handed()[UE.pathOf(tape)] ~= nil and #attached == 0,
+      ("%s %d"):format(tostring(NpcSync._handed()[UE.pathOf(tape)]), #attached))
+-- The host's customer put it in the host's basket: here it comes loose.
+mesh.AttachChildren = { bodyPart }
+tapeRoot.AttachParent = nil
+UE.beginFrame()
+NpcSync._basketPass(true)     -- the quick pass, a few frames on
+check("loose from a customer's hand, it goes in that customer's own basket here (snapped, as on the host)",
+      #attached == 1 and attached[1].comp == container and attached[1].rule == 2 and attached[1].scale == 1 and NpcSync.stats().basketed == 1,
+      ("%d attached, basketed %s"):format(#attached, tostring(NpcSync.stats().basketed)))
+UE.beginFrame()
+NpcSync._basketPass()
+check("and stays there without being put in again", #attached == 1, ("%d"):format(#attached))
+tapeRoot.AttachParent = nil
+UE.beginFrame()
+NpcSync._basketPass()
+check("taken out of the basket by the host's customer (onto the counter): let go, never put back",
+      #attached == 1 and NpcSync._handed()[UE.pathOf(tape)] == nil and NpcSync.stats().basketReleased == 1,
+      ("%d, released %s"):format(#attached, tostring(NpcSync.stats().basketReleased)))
+-- In a hand again, then the host puts it somewhere this game can find: left to the engine.
+mesh.AttachChildren = { bodyPart, handComp }
+tapeRoot.AttachParent = mesh
+UE.beginFrame()
+NpcSync._basketPass()
+tapeRoot.AttachParent = H.obj("SceneComponent", { __isActor = false })
+UE.beginFrame()
+NpcSync._basketPass()
+mesh.AttachChildren = { bodyPart }
+tapeRoot.AttachParent = nil
+UE.beginFrame()
+NpcSync._basketPass()
+check("once the host has put it somewhere this game can find, it is not watched any more",
+      #attached == 1 and NpcSync._handed()[UE.pathOf(tape)] == nil, ("%d"):format(#attached))
+-- A tape that just lies loose, never in a customer's hand: untouched.
+local loose = H.obj("videotape_C", { RootComponent = H.obj("SceneComponent", { __isActor = false }), ["can be Interact with"] = true })
+loose.K2_AttachToComponent = function() attached[#attached + 1] = { comp = "loose" } end
+UE.beginFrame()
+NpcSync._basketPass()
+check("a tape that was never in a customer's hand is never put in a basket", #attached == 1, ("%d"):format(#attached))
+-- Hidden (rented out) before the pass: let go.
+mesh.AttachChildren = { bodyPart, handComp }
+tapeRoot.AttachParent = mesh
+UE.beginFrame()
+NpcSync._basketPass()
+mesh.AttachChildren = { bodyPart }
+tapeRoot.AttachParent = nil
+tape.bHidden = true
+UE.beginFrame()
+NpcSync._basketPass()
+check("a hidden one (rented out) is not put in the basket", #attached == 1 and NpcSync._handed()[UE.pathOf(tape)] == nil,
+      ("%d"):format(#attached))
+
 H.theWorld.NetDriver.ServerConnection = nil
 H.world.objects["AI_Client_Character_C"] = savedClients
 H.staticObjects[SPEAK], H.staticObjects[PERM] = nil, nil
@@ -3984,6 +4623,46 @@ rpcGuestPC.Pawn = guestPawnOnHost
 if H.hooks[BEGIN] then H.hooks[BEGIN](talk) end
 check("a talk the host started for a guest stops turning the host's camera and leaves the host's screen",
       stopped == 1 and hostWidget.inVp == false, ("stopped %d, on screen %s"):format(stopped, tostring(hostWidget.inVp)))
+
+-- REPORTED (17 Nov 2026): "the host game is frozen". A customer's talk begins
+-- a moment after the guest's click, from the customer's own task - outside the
+-- guest's replay - and the game switches player 0, the host, to dialog
+-- controls (pointer on, walking keys off). Its end, inside the guest's
+-- answer, frees the guest instead. The host gets its controls back at once.
+do
+    local savedWalk, savedCursor, savedToggle = hostPC["Walking Mapping Context is Enable"], hostPC.bShowMouseCursor,
+                                                hostPC["Toggle Normal walking Mapping Context"]
+    hostPC["Walking Mapping Context is Enable"], hostPC.bShowMouseCursor = true, false
+    hostPC["Toggle Normal walking Mapping Context"] = function(self, on) self["Walking Mapping Context is Enable"] = on end
+    UE.beginFrame()
+    TalkSync._noteHost()                                   -- the host, walking, as of this tick
+    local widget2 = H.obj("UI_Talk_C", { __isActor = false, inVp = true,
+        IsInViewport = function(self) return self.inVp end, RemoveFromParent = function(self) self.inVp = false end })
+    local talk2 = H.spawn("TalkSystem_C", { Player = guestPawnOnHost, ["Widget Talk"] = widget2, ["Force Stop LookAt"] = function() end })
+    hostPC["Walking Mapping Context is Enable"], hostPC.bShowMouseCursor = false, true     -- what its BeginPlay did to player 0
+    if H.hooks[BEGIN] then H.hooks[BEGIN](talk2) end
+    check("a guest's talk that began outside the guest's own press gives the host its controls back",
+          hostPC["Walking Mapping Context is Enable"] == true and hostPC.bShowMouseCursor == false,
+          ("walking %s, pointer %s"):format(tostring(hostPC["Walking Mapping Context is Enable"]), tostring(hostPC.bShowMouseCursor)))
+    -- The host in a menu (pointer on, no walking) when that talk ends outside a replay.
+    hostPC["Walking Mapping Context is Enable"], hostPC.bShowMouseCursor = false, true
+    UE.beginFrame()
+    TalkSync._noteHost()
+    hostPC["Walking Mapping Context is Enable"], hostPC.bShowMouseCursor = true, false     -- Set Player In Game Mode on player 0
+    if H.hooks[ENDFN] then H.hooks[ENDFN](talk2) end
+    check("and its end does not pull the host out of a menu",
+          hostPC["Walking Mapping Context is Enable"] == false and hostPC.bShowMouseCursor == true,
+          ("walking %s, pointer %s"):format(tostring(hostPC["Walking Mapping Context is Enable"]), tostring(hostPC.bShowMouseCursor)))
+    TalkSync._drop(talk2)
+    talk2.__dead = true
+    for i, o in ipairs(H.world.objects["TalkSystem_C"] or {}) do
+        if o == talk2 then table.remove(H.world.objects["TalkSystem_C"], i) break end
+    end
+    hostPC["Walking Mapping Context is Enable"], hostPC.bShowMouseCursor = savedWalk, savedCursor
+    hostPC["Toggle Normal walking Mapping Context"] = savedToggle
+    UE.beginFrame()
+    TalkSync._noteHost()
+end
 local before = #sentStrings
 UE.beginFrame()
 TalkSync.tickHost(100.5)
@@ -4053,7 +4732,7 @@ check("the guest's clicks are not sent to the host as store clicks meanwhile", #
 if H.hooks[ANSWER_FN] then H.hooks[ANSWER_FN](items[1]) end
 local sent = upSends[#upSends]
 check("the answer goes to the host as action 11, its type in the pitch",
-      #upSends > upBefore and sent and math.abs(UE.field(sent.rot, "Roll") - 111) < 0.01
+      #upSends > upBefore and sent and math.floor(UE.field(sent.rot, "Roll") + 0.5) == 111
       and math.abs(UE.field(sent.rot, "Pitch") - 2) < 0.01,
       sent and ("roll %s pitch %s"):format(tostring(UE.field(sent.rot, "Roll")), tostring(UE.field(sent.rot, "Pitch")))
       or "nothing sent")
@@ -4074,6 +4753,8 @@ Native._fake({
     rt_read_ptr = function() return nil end,
 })
 UE.beginFrame()
+-- (A guest the host has heard nothing from yet: see the popcorn section.)
+Chan._forgetActions()
 if sent then upHook(rpcGuestPC, sent.loc, sent.rot) end
 Chan.pump()
 check("the host answers the talk with the guest's choice", hostClicks[1] == 2, tostring(hostClicks[1]))
@@ -4339,7 +5020,7 @@ do
     local function sentSince(n, code)
         for i = n + 1, #upSends do
             local r = UE.field(upSends[i].rot, "Roll")
-            if r and math.abs(r - (100 + code)) < 0.01 then return upSends[i] end
+            if r and math.floor(r + 0.5) == 100 + code then return upSends[i] end
         end
         return nil
     end
@@ -4391,7 +5072,7 @@ local asked = GuestInput2.backToStore()
 local wire = upSends[#upSends]
 check("Back to the store on a guest switches its walking back on and asks the host",
       asked == true and me.collides == true and me.CharacterMovement.MovementMode == 1
-      and #upSends > upBefore and math.abs((UE.field(wire.rot, "Roll") or 0) - 112) < 0.01,
+      and #upSends > upBefore and math.floor((UE.field(wire.rot, "Roll") or 0) + 0.5) == 112,
       ("asked=%s collides=%s mode=%s sends=%d"):format(tostring(asked), tostring(me.collides),
        tostring(me.CharacterMovement.MovementMode), #upSends - upBefore))
 
@@ -4665,6 +5346,11 @@ asHost()
 local hostGuestPawn = H.obj("Player_Character_C", { GetAddress = function() return 0xC2 end,
     K2_GetActorLocation = function() return { X = 1791, Y = -1426, Z = 92 } end })
 guestPC.Pawn = hostGuestPawn
+-- One Lua plays both games here: the presses the guest's half numbered in the
+-- sections above never reached this host, which reads that as presses lost
+-- on the way and holds the next one back for them (rpcchan.lua, "IN THE ORDER
+-- THEY WERE PRESSED"). A guest the host has heard nothing from yet.
+Chan._forgetActions()
 if fillSend then
     upHook(guestPC, fillSend.loc, fillSend.rot)
     Chan.pump()
@@ -4869,8 +5555,10 @@ local function lastAnswer()
 end
 
 -- A guest orders the poster frame (decorations page, first card): the host's
--- own catalogue places it, and the guest is told.
+-- own catalogue places it, and the guest is told. (A guest the host has heard
+-- nothing from yet: see the popcorn section.)
 sentStrings = {}
+require("rpcchan")._forgetActions()
 act(21, 1, 3001, 3500, 7)
 check("a guest's catalogue order is placed by the host's own catalogue: that product, that price, no card made",
       #T.ordered == 1 and T.ordered[1].cls == T.poster and T.ordered[1].pennies == 3500 and T.ordered[1].card == nil,
@@ -5678,12 +6366,22 @@ end
 guestPC.Pawn["Look At Test"] = function(self) R.seenRef = R.zone["ref Player Character"] end
 guestPC.Pawn["InpActEvt_Input_Secondary-Trigger_K2Node_EnhancedInputActionEvent_23"] = function() end
 R.now = R.now + 1
+-- (A guest the host has heard nothing from yet: see the popcorn section.)
+require("rpcchan")._forgetActions()
 upHook(guestPC, { X = 2400, Y = -1700, Z = 150 }, UE.rotArg({ Pitch = 0, Yaw = 0, Roll = 102 }))
 require("rpcchan").pump()
 check("a customer's request zone takes what the guest hands over from the guest, during its press",
       R.seenRef == guestPC.Pawn, tostring(R.seenRef))
-check("and has the host's pawn again after it", R.zone["ref Player Character"] == R.hostPawnObj,
+-- The host's OWN pawn, whoever the zone had noted before: a request a guest
+-- said yes to noted that guest when it was made (MEASURED, 17 Nov 2026), and
+-- the host's own click was then checked against the guest's hands.
+UE.beginFrame()
+check("and has the host's own pawn after it", UE.valid(UE.GetPawn()) and R.zone["ref Player Character"] == UE.GetPawn(),
       tostring(R.zone["ref Player Character"]))
+R.zone["ref Player Character"] = guestPC.Pawn          -- made inside that guest's replayed "Sure!"
+local given = require("guestinput")._zonesToHost()
+check("a request a guest said yes to is the host's to hand things to as well",
+      given == 1 and R.zone["ref Player Character"] == UE.GetPawn(), ("%s given"):format(tostring(given)))
 UE.findAll = R.realAll2
 
 -- Leave everything as it was.
@@ -6033,6 +6731,116 @@ check("and left alone once its physics is off again", moved == nil, "moved again
 check("hidden ones (rented out) are not followed", hiddenMoved == false, "moved a hidden tape")
 H.staticObjects[TOGGLE] = savedToggle
 Thrown.reset()
+
+-- REPORTED (2 Dec 2026, a guest: "so broken"). MEASURED: a guest's own click on
+-- a tape lying on the floor did nothing in its game - loose tapes are solid on
+-- the host (the throw's Toggle Simulate Physic) and not on a guest, whose game
+-- never runs the throw - while the host picked it up; every later click was
+-- one off, and a click with the host's tape in hand threw it. The host lists
+-- where its loose things lie; a guest makes its copies there solid.
+do
+    local Chan = require("rpcchan")
+    local sent = {}
+    local bcastWas, readyWas = Chan.broadcast, Chan.isReady
+    Chan.broadcast = function(t, f) sent[#sent + 1] = { t = t, f = f } return 1 end
+    local ready = false
+    Chan.isReady = function() return ready end
+    local function solidLoose(x, hidden)
+        local solid = true
+        return H.obj("videotape_C", { bHidden = hidden or false, Mesh = loose(),
+            RootComponent = H.obj("SceneComponent", { __isActor = false }),
+            GetActorEnableCollision = function() return solid end,
+            K2_GetActorLocation = function() return { X = x, Y = -2800, Z = 2 } end })
+    end
+    local onFloor, hiddenOne = solidLoose(2460), solidLoose(0, true)
+    local shelved = H.obj("videotape_C", { Mesh = loose(), RootComponent = H.obj("SceneComponent", { __isActor = false }),
+        GetActorEnableCollision = function() return false end,
+        K2_GetActorLocation = function() return { X = 900, Y = 0, Z = 120 } end })
+    local findAllWas = UE.findAll
+    UE.findAll = function(short)
+        if short == "PickupActor_C" then return { onFloor, hiddenOne, shelved } end
+        return findAllWas(short)
+    end
+    Thrown.reset()
+    fakeNow = fakeNow + 1
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    check("loose things: before any guest is in, nothing is looked for or sent", #sent == 0, ("%d sent"):format(#sent))
+    ready = true
+    fakeNow = fakeNow + 1
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    check("nor in the first seconds of a guest's join", #sent == 0, ("%d sent"):format(#sent))
+    fakeNow = fakeNow + 6
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    local lse = sent[#sent]
+    check("the host finds what a save left lying loose (solid, not hidden) and tells the guests where",
+          lse and lse.t == "lse" and lse.f.n == "1" and lse.f.e1 == "2460.0,-2800.0,2.0" and lse.f.of == "1",
+          lse and (lse.t .. " n=" .. tostring(lse.f.n) .. " " .. tostring(lse.f.e1)) or "nothing sent")
+    local n1 = #sent
+    fakeNow = fakeNow + 1
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    check("and not again while nothing changes", #sent == n1, ("%d more"):format(#sent - n1))
+    fakeNow = fakeNow + 11
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    check("but again after a while (a guest who came later, a lost one)", #sent == n1 + 1, ("%d more"):format(#sent - n1))
+    -- Picked up on the host: physics off - the list changes at once.
+    H.hooks[TOGGLE]({ get = function() return onFloor end }, { get = function() return false end })
+    fakeNow = fakeNow + 1
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    check("picked up on the host: an empty list goes out", #sent == n1 + 2 and sent[#sent].f.n == "0",
+          sent[#sent] and ("n=" .. tostring(sent[#sent].f.n)) or "nothing")
+    UE.findAll = findAllWas
+    Chan.broadcast, Chan.isReady = bcastWas, readyWas
+
+    -- The guest's side.
+    local conn = H.theWorld.NetDriver.ServerConnection
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+    UE.beginFrame()
+    local collide = {}
+    local function copy(x, addr, held, solid)
+        local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = x, Y = -2800, Z = 2 },
+            AttachParent = held and H.obj("SceneComponent", { __isActor = false }) or nil })
+        local c = H.obj("videotape_C", { RootComponent = root, GetAddress = function() return addr end })
+        c.GetActorEnableCollision = function() return collide[addr] == true or solid == true end
+        c.SetActorEnableCollision = function(_, on) collide[addr] = on end
+        return c
+    end
+    local floorCopy = copy(2462, 0xA1)          -- 2 cm from the host's place
+    local farCopy = copy(3000, 0xA2)
+    local heldCopy = copy(2460, 0xA3, true)     -- in a hand at the same place: not that one
+    local ownThrow = copy(1000, 0xA4, false, true)
+    local copies = { heldCopy, floorCopy, farCopy, ownThrow }
+    UE.findAll = function(short)
+        if short == "PickupActor_C" then return copies end
+        return findAllWas(short)
+    end
+    Thrown._onLoose({ s = "7", k = "1", of = "2", n = "1", e1 = "2460.0,-2800.0,2.0" })
+    check("a guest applies a list only when it has all of its parts", collide[0xA1] == nil, tostring(collide[0xA1]))
+    Thrown._onLoose({ s = "7", k = "2", of = "2", n = "0" })
+    check("a guest makes its copy at the host's loose place solid - not one in a hand, not one elsewhere",
+          collide[0xA1] == true and collide[0xA2] == nil and collide[0xA3] == nil,
+          ("%s %s %s"):format(tostring(collide[0xA1]), tostring(collide[0xA2]), tostring(collide[0xA3])))
+    collide[0xA1] = "untouched"
+    Thrown._onLoose({ s = "8", k = "1", of = "1", n = "1", e1 = "2460.0,-2800.0,2.0" })
+    check("the same list again soon is not gone through again", collide[0xA1] == "untouched", tostring(collide[0xA1]))
+    collide[0xA1] = true
+    -- Picked up: the host lists it no more; the copy is in a hand here now.
+    floorCopy.RootComponent.AttachParent = H.obj("SceneComponent", { __isActor = false })
+    Thrown._onLoose({ s = "9", k = "1", of = "1", n = "0" })
+    check("one it made solid that the host no longer lists is made not solid again",
+          collide[0xA1] == false, tostring(collide[0xA1]))
+    check("and what this game threw itself (solid by its own throw) is never touched", collide[0xA4] == nil,
+          tostring(collide[0xA4]))
+    UE.findAll = findAllWas
+    H.theWorld.NetDriver.ServerConnection = conn
+    UE.beginFrame()
+    Thrown.reset()
+end
 
 -- MEASURED: UE4SS's StaticFindObject walks every object in the engine (11 ms),
 -- and the host crashed inside that walk. Every module goes through ue.lua's.
@@ -6581,6 +7389,101 @@ deliver()
 check("the host's machine animations play on the guest's own copy of that machine",
       played[1] == "Return_C@1912 Set Material Frame 1" and played[2] == "Scanner_Dropbox_C@1883 Flash Scanner Light true,0.6,3,false"
       and #played == 2, table.concat(played, " | "))
+-- REPORTED (3 Dec 2026): no sound at the return desk or the till on a guest.
+-- The machines' own sounds, played on the guest's copy: a function that only
+-- plays a sound is called there; for a host-only event only its sound plays.
+H.snd = { log = {} }
+H.snd.scan = machinePart("Scanner_Dropbox_C", 1883, { "Play Sound Scan" })
+H.snd.comp = function(name) return H.obj("AudioComponent", { __isActor = false,
+    SetSound = function(_, snd) H.snd.log[#H.snd.log + 1] = name .. " sound " .. tostring(snd and snd.tag) end,
+    Play = function() H.snd.log[#H.snd.log + 1] = name .. " play" end }) end
+H.snd.rew = H.obj("Rewinder_C", { K2_GetActorLocation = function() return { X = 1950, Y = 0, Z = 90 } end,
+    Audio_Rewinding = H.snd.comp("rewinding"), Audio_Door = H.snd.comp("door"),
+    ["sfx - Insert Tape"] = H.obj("SoundWave", { __isActor = false, tag = "insert" }),
+    ["Door Close Event - Start Rewinding"] = function() H.snd.log[#H.snd.log + 1] = "EVENT RAN" end,
+    ["Stop Rewinding"] = function() H.snd.log[#H.snd.log + 1] = "EVENT RAN" end })
+H.snd.findAll = UE.findAll
+UE.findAll = function(short)
+    if short == "Scanner_Dropbox_C" then return { H.snd.scan } end
+    if short == "Rewinder_C" then return { H.snd.rew } end
+    return H.snd.findAll(short)
+end
+played = {}
+msg = P2P.encode("anim", { n = "3", e1 = "27	Scanner_Dropbox_C	1883.0,0.0,90.0	2",
+                                    e2 = "33	Rewinder_C	1950.0,0.0,90.0	",
+                                    e3 = "34	Rewinder_C	1950.0,0.0,90.0	" })
+deliver()
+check("the scanner's beep plays on the guest's own scanner, with the host's kind of beep",
+      played[1] == "Scanner_Dropbox_C@1883 Play Sound Scan 2" and #played == 1, table.concat(played, " | "))
+check("the rewinder's sounds play on the guest's rewinder - the sound only, never the host's event",
+      H.snd.log[1] == "rewinding play" and H.snd.log[2] == "door sound insert" and H.snd.log[3] == "door play"
+      and #H.snd.log == 3, table.concat(H.snd.log, " | "))
+UE.findAll = H.snd.findAll
+-- REPORTED (17 Nov 2026): "the guest game doesn't have the reserved stickers".
+-- MEASURED: the host showed it on four tapes, a guest who joined later on two.
+-- The host sends where its reserved / for-sale tapes stand; the guest puts
+-- the sticker on its own copy at each place.
+local toggles = {}
+local function tapeAt(x, err, shows)
+    local t = H.obj("videotape_C", { Error = err, K2_GetActorLocation = function() return { X = x, Y = -1208, Z = 109 } end })
+    if shows then t["Reserved Sticker"] = H.obj("StaticMeshComponent", { __isActor = false, bVisible = true }) end
+    t["Toggle Reserved Sticker"] = function(_, on) toggles[#toggles + 1] = "r@" .. x .. " " .. tostring(on) end
+    t["Toggle Selling Sticker"] = function(_, on) toggles[#toggles + 1] = "s@" .. x .. " " .. tostring(on) end
+    return t
+end
+local stickerTapes = { tapeAt(1965, 7, true), tapeAt(1983, 7, false), tapeAt(2001, 8, false), tapeAt(2019, 0, false),
+    H.obj("videotape_C", { Error = 7, K2_GetActorLocation = function() return { X = 0, Y = 0, Z = 0 } end }) }
+local findAllMachines = UE.findAll
+UE.findAll = function(short)
+    if short == "Cartridge_Base_C" then return stickerTapes end
+    return findAllMachines(short)
+end
+local stickerLines = Mirror._stickerLines()
+check("the host lists where its reserved and for-sale tapes stand - not the ones out for rent",
+      #stickerLines == 3 and stickerLines[1] == "1965.0,-1208.0,109.0,r" and stickerLines[3] == "2001.0,-1208.0,109.0,s",
+      table.concat(stickerLines, " | "))
+Mirror._onStickers({ n = "3", e1 = stickerLines[1], e2 = stickerLines[2], e3 = stickerLines[3] })
+check("a guest puts the sticker on its own copies - only where it is not showing already",
+      #toggles == 2 and toggles[1] == "r@1983 true" and toggles[2] == "s@2001 true", table.concat(toggles, " | "))
+Mirror._onStickers({ n = "3", e1 = stickerLines[1], e2 = stickerLines[2], e3 = stickerLines[3] })
+check("and the same list again is not gone through again", #toggles == 2, table.concat(toggles, " | "))
+-- More than 24 places come in two messages, each its own list on the guest;
+-- remembering only the last one made each message look new every time, and
+-- every one cost the ~10 ms pass again (found reading the code, 2 Dec 2026).
+do
+    local passes = function() return Mirror._stats().stickerPasses or 0 end
+    local A = { n = "1", e1 = stickerLines[1] }
+    local B = { n = "1", e1 = stickerLines[3] }
+    local was = passes()
+    Mirror._onStickers(A)
+    Mirror._onStickers(B)
+    local firstTwo = passes() - was
+    Mirror._onStickers(A)
+    Mirror._onStickers(B)
+    check("a list in two messages: each gone through once, and not again when they come round again",
+          firstTwo == 2 and passes() - was == 2, ("%d pass(es), then %d"):format(firstTwo, passes() - was))
+end
+-- REPORTED (18 Nov 2026): "the return desk is laggy". MEASURED: the game calls
+-- both Toggles with false for every ordinary tape whenever its state is set,
+-- each was sent, and each cost the guest 11 ms - bursts of 6 to 11 at a time.
+Mirror.reset()
+do
+    local ev = Mirror._stickerEvent
+    local plain = H.obj("videotape_C", { GetAddress = function() return 0x8801 end })
+    local reserved = H.obj("videotape_C", { GetAddress = function() return 0x8802 end })
+    check("a sticker taken off a tape that never had one is not sent to anybody",
+          ev("r", plain, false) == false and ev("s", plain, false) == false)
+    check("a sticker put on is sent, once", ev("r", reserved, true) == true and ev("r", reserved, true) == false)
+    check("and taken off that tape again, it is sent - once",
+          ev("r", reserved, false) == true and ev("r", reserved, false) == false)
+    -- One the host's own list found (it was reserved before the hooks were there).
+    Mirror.reset()
+    stickerTapes[2].GetAddress = function() return 0x8803 end
+    Mirror._stickerLines()
+    check("a tape the host's list found reserved has its sticker's removal sent too",
+          ev("r", stickerTapes[2], false) == true)
+end
+Mirror.reset()
 UE.findAll = realFindAll
 H.theWorld.NetDriver.ServerConnection = nil
 World.reset()
@@ -6598,9 +7501,9 @@ local CarrySync = require("carrysync")
 CarrySync.reset()
 local function fname(s) return { ToString = function() return s end } end
 local handSocket = H.obj("SceneComponent", { __isActor = false, children = {},
-    GetFName = function() return fname("AttachObject Socket") end,
     GetNumChildrenComponents = function(self) return #self.children end,
     GetChildComponent = function(self, i) return self.children[i + 1] end })
+handSocket.GetFName = function() return fname("AttachObject Socket") end     -- after H.obj, which names it
 local me = H.obj("Player_Character_C", { ["AttachObject Socket"] = handSocket,
     GetFName = function() return fname("Player_Character_C_7") end })
 handSocket.GetOwner = function() return me end
@@ -6670,7 +7573,8 @@ check("and this game's slot forgets it (found through its shelf, not a walk of e
 
 -- Held up to look at (F): another socket of this guest, the host's record
 -- still the hand. Whose it is agrees - where on the guest is this game's own.
-local inspector = H.obj("SceneComponent", { __isActor = false, GetFName = function() return fname("Inspector Object Socket") end })
+local inspector = H.obj("SceneComponent", { __isActor = false })
+inspector.GetFName = function() return fname("Inspector Object Socket") end
 inspector.GetOwner = function() return me end
 attachedTo = inspector
 handSocket.children = {}
@@ -6697,6 +7601,44 @@ CarrySync.tickGuest(at(10.6))
 check("what this game spawned itself (the popcorn shovel) is never touched", attaches == 1,
       ("%d move(s)"):format(attaches))
 
+-- REPORTED (1.9.4, the guest's recording): tapes floating, on the floor,
+-- crooked over a slot - loose here AND loose on the host, in different places.
+-- The host's last place is in ReplicatedMovement; a tape this guest handled
+-- that lies elsewhere is moved there with the engine's own OnRep.
+handSocket.children = {}
+local loosePlace = { X = 820, Y = -1232, Z = 152 }
+local snaps = 0
+local looseRoot = H.obj("SceneComponent", { __isActor = false, GetAttachParent = function() return nil end })
+local loose = H.obj("videotape_C", { RootComponent = looseRoot, Role = 1, bReplicateMovement = false,
+    GetFName = function() return fname("videotape_C_77") end,
+    GetFullName = function() return "videotape_C /Game/Store.Store:PersistentLevel.videotape_C_77" end,
+    AttachmentReplication = { },
+    ReplicatedMovement = { Location = { X = 787, Y = -1232, Z = 152 }, Rotation = { Pitch = 0, Yaw = 90, Roll = 0 } },
+    K2_GetActorLocation = function() return loosePlace end })
+loose.OnRep_ReplicatedMovement = function(self)
+    if self.bReplicateMovement ~= true then return end          -- the engine returns at once without it
+    snaps = snaps + 1
+    loosePlace = { X = 787, Y = -1232, Z = 152 }
+end
+looseRoot.GetOwner = function() return loose end
+UE.findObject = function(path)
+    if path and path:find("videotape_C_77", 1, true) then return loose end
+    if path and path:find("videotape_C_42", 1, true) then return tape end
+    return realFindObject(path)
+end
+CarrySync._watch(loose)
+CarrySync.tickGuest(at(20))
+CarrySync.tickGuest(at(20.3))
+CarrySync.tickGuest(at(20.6))
+check("a tape this guest handled, loose here 33 cm from where the host has it, is moved to the host's place",
+      snaps == 1 and loosePlace.X == 787 and loose.bReplicateMovement == true,
+      ("%d snap(s), at X %s, flag %s"):format(snaps, tostring(loosePlace.X), tostring(loose.bReplicateMovement)))
+loosePlace = { X = 789, Y = -1232, Z = 152 }               -- 2 cm: the same place
+CarrySync.tickGuest(at(21))
+CarrySync.tickGuest(at(21.3))
+CarrySync.tickGuest(at(21.6))
+check("and one within a few cm of the host's place is left alone", snaps == 1, ("%d snap(s)"):format(snaps))
+
 os.clock = realClock
 UE.findAll, UE.findObject = realFindAll, realFindObject
 hostPC.Pawn = savedPawn
@@ -6705,9 +7647,894 @@ CarrySync.reset()
 UE.beginFrame()
 end)()
 
+-- ------------------------------- carrying: what a guest offers a customer --
+-- REPORTED (17 Nov 2026): "I can't interact with customers". A customer's
+-- request is a zone only the host has, so a guest's own click with a tape in
+-- hand could only throw it at the customer while the host judged the same
+-- click. The guest's game now holds the tape back while it looks at a
+-- customer (the game's own "can be Interact with" switch, which its Throw
+-- obeys), and a throw that got through anyway is put back.
+;(function()
+print("\n-- carrying: what a guest offers a customer stays in its hand for the host to judge --")
+local CarrySync = require("carrysync")
+CarrySync.reset()
+local function fname(s) return { ToString = function() return s end } end
+local handSocket = H.obj("SceneComponent", { __isActor = false, children = {},
+    GetNumChildrenComponents = function(self) return #self.children end,
+    GetChildComponent = function(self, i) return self.children[i + 1] end })
+handSocket.GetFName = function() return fname("AttachObject Socket") end
+local cam = H.obj("CameraComponent", { __isActor = false,
+    K2_GetComponentLocation = function() return { X = 800, Y = -1200, Z = 150 } end,
+    GetForwardVector = function() return { X = 1, Y = 0, Z = 0 } end })
+local holdSets = {}
+local me = H.obj("Player_Character_C", { ["AttachObject Socket"] = handSocket, ["Current Tool in hand"] = 0,
+    Camera = cam, GetAddress = function() return 0x5101 end,
+    K2_GetActorLocation = function() return { X = 800, Y = -1200, Z = 92 } end })
+me["Set Object Hold"] = function(self, o) holdSets[#holdSets + 1] = o self["Object Hold"] = o end
+handSocket.GetOwner = function() return me end
+local attachedTo = handSocket
+local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = -68.5, Y = 21, Z = 8 },
+    GetAttachParent = function() return attachedTo end,
+    K2_SetRelativeLocationAndRotation = function(self, loc) self.RelativeLocation = { X = loc.X, Y = loc.Y, Z = loc.Z } end })
+local attaches, physicsOff = 0, 0
+local tape = H.obj("videotape_C", { RootComponent = root, Role = 1, ["can be Interact with"] = true,
+    ["Simulated Physics"] = false, GetAddress = function() return 0x7701 end,
+    K2_GetActorLocation = function() return { X = 830, Y = -1200, Z = 140 } end,
+    AttachmentReplication = { AttachParent = me, AttachComponent = handSocket, AttachSocket = fname("None"),
+                              LocationOffset = { X = -68.5, Y = 21, Z = 8 },
+                              RotationOffset = { Pitch = 2.5, Yaw = 135, Roll = 345.5 } } })
+tape.GetFullName = function() return "videotape_C /Game/Store.Store:PersistentLevel.videotape_C_51" end
+tape["Toggle Simulate Physic"] = function(self, on) if not on then physicsOff = physicsOff + 1 end self["Simulated Physics"] = on end
+tape.K2_AttachToComponent = function(_, comp) attaches = attaches + 1 attachedTo = comp handSocket.children = { root } end
+root.GetOwner = function() return tape end
+handSocket.children = { root }
+me["Object Hold"] = tape
+-- 150 cm ahead of the camera, waiting for what they asked for (Current Task 7).
+local customer = H.spawn("AI_Client_Character_C", { ["Current Task"] = 7,
+    K2_GetActorLocation = function() return { X = 950, Y = -1190, Z = 90 } end })
+local aimFwd = { X = 1, Y = 0, Z = 0 }
+cam.GetForwardVector = function() return aimFwd end
+local shelfSlot = H.obj("Shelve_Container_C", { __isActor = false })
+local TICK_FN  = "/Game/VideoStore/core/pawn/Player_Character.Player_Character_C:ReceiveTick"
+local THROW_FN = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C:Throw"
+H.staticObjects[TICK_FN]  = H.obj("Function", { __isActor = false, GetAddress = function() return 0x9401 end })
+H.staticObjects[THROW_FN] = H.obj("Function", { __isActor = false, GetAddress = function() return 0x9402 end })
+local savedPawn = hostPC.Pawn
+hostPC.Pawn = me
+local realFindObject = UE.findObject
+UE.findObject = function(path) if path and path:find("videotape_C_51", 1, true) then return tape end return realFindObject(path) end
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE._resetLookups()
+local realClock = os.clock
+local t0 = realClock()
+local function at(dt) os.clock = function() return t0 + dt end return t0 + dt end
+UE.beginFrame()
+CarrySync.tickGuest(at(0))                       -- hooks the pawn's tick and the throw
+CarrySync.tickGuest(at(0.3))                     -- and this look arms it: something of the host's is in the hand
+local frame, threw = H.hooks[TICK_FN], H.hooks[THROW_FN]
+check("a guest's game is listened to at its pawn's tick and at its own throws",
+      type(frame) == "function" and type(threw) == "function", type(frame) .. ", " .. type(threw))
+local function tick(pawn) if frame then frame({ get = function() return pawn end }) end end
+
+local box = CarrySync._aimsAtBox
+check("the aim test: a ray through the box within reach hits, one past it or too far does not",
+      box({ X = 0, Y = 0, Z = 150 }, { X = 1, Y = 0, Z = 0 }, { X = 150, Y = 10, Z = 90 }) == true
+      and box({ X = 0, Y = 0, Z = 150 }, { X = 0, Y = 1, Z = 0 }, { X = 150, Y = 10, Z = 90 }) == false
+      and box({ X = 0, Y = 0, Z = 150 }, { X = 1, Y = 0, Z = 0 }, { X = 400, Y = 10, Z = 90 }) == false
+      and box({ X = 0, Y = 0, Z = 150 }, { X = -1, Y = 0, Z = 0 }, { X = 150, Y = 10, Z = 90 }) == false)
+aimFwd = { X = 0, Y = 1, Z = 0 }                 -- at a shelf beside the customer
+tick(me)
+check("aiming at a shelf, what the guest holds can be thrown as ever", tape["can be Interact with"] == true)
+aimFwd = { X = 1, Y = 0, Z = 0 }
+tick(me)
+check("aiming at a customer who waits for a request, the game's own switch holds it in the hand (its Throw returns at once)",
+      tape["can be Interact with"] == false)
+local other = H.obj("Player_Character_C", { ["Object Hold"] = tape, Camera = cam,
+    GetAddress = function() return 0x5102 end })
+aimFwd = { X = 0, Y = 1, Z = 0 }
+tick(other)
+check("another player's tick does not give it back", tape["can be Interact with"] == false)
+tick(me)
+check("aiming elsewhere again, it can be thrown again - the same frame", tape["can be Interact with"] == true)
+-- A customer who asked for nothing: a throw at them is a throw on the host too.
+customer["Current Task"] = 9
+CarrySync.tickGuest(at(0.6))                     -- the next look (four a second) sees nobody waiting
+aimFwd = { X = 1, Y = 0, Z = 0 }
+tick(me)
+check("aiming at a customer who asked for nothing, nothing is held back", tape["can be Interact with"] == true)
+customer["Current Task"] = 7
+CarrySync.tickGuest(at(0.9))
+aimFwd = { X = 0, Y = 1, Z = 0 }
+
+-- The game's own glide to the hand has the switch off: not ours to end.
+tape["can be Interact with"] = false
+tick(me)
+check("a switch the game itself turned off (a thing gliding to the hand) is not turned on by looking away",
+      tape["can be Interact with"] == false)
+tape["can be Interact with"] = true
+
+-- Held back, then gone from the hand (the customer took it): the switch comes back.
+aimFwd = { X = 1, Y = 0, Z = 0 }
+tick(me)
+check("(held back again, aimed at the customer)", tape["can be Interact with"] == false)
+me["Object Hold"] = nil
+CarrySync.tickGuest(at(1.2))
+check("a thing held back that left the hand (the customer took it) gets its switch back",
+      tape["can be Interact with"] == true, tostring(tape["can be Interact with"]))
+tick(me)
+check("and with an empty hand the frame hook does nothing", tape["can be Interact with"] == true)
+me["Object Hold"] = tape
+CarrySync.tickGuest(at(1.5))
+
+-- MEASURED (17 Nov 2026, two copies): a tape held back, then put on the stack
+-- while the next one in the hand was held back too, kept its switch off.
+local tape2 = H.obj("videotape_C", { Role = 1, ["can be Interact with"] = true, GetAddress = function() return 0x7702 end })
+tape2.GetFullName = function() return "videotape_C /Game/Store.Store:PersistentLevel.videotape_C_52" end
+local findBoth = UE.findObject
+UE.findObject = function(path) if path and path:find("videotape_C_52", 1, true) then return tape2 end return findBoth(path) end
+aimFwd = { X = 1, Y = 0, Z = 0 }
+tick(me)                                         -- the first tape, held back
+me["Object Hold"] = tape2                        -- the game puts it on the stack and this one in the hand
+tick(me)                                         -- and this one is held back too, before the next look
+check("(both held back)", tape["can be Interact with"] == false and tape2["can be Interact with"] == false)
+CarrySync.tickGuest(at(1.8))
+check("a tape held back and then put on the stack gets its switch back, though another is held back now",
+      tape["can be Interact with"] == true and tape2["can be Interact with"] == false,
+      tostring(tape["can be Interact with"]) .. ", " .. tostring(tape2["can be Interact with"]))
+customer["Current Task"] = 9                     -- the customer has what they wanted: nobody waits
+CarrySync.tickGuest(at(2.1))
+check("and when nobody waits any more, the one in the hand gets its switch back too",
+      tape2["can be Interact with"] == true, tostring(tape2["can be Interact with"]))
+-- REPORTED (18 Nov 2026, a real mouse at the return desk). MEASURED: with a
+-- scanned tape in hand, a click on the next tape in the tray made the guest's
+-- own game throw the held one. At a machine the host works nothing is thrown
+-- by this game, wherever it aims - and it is armed before the tape arrives.
+customer["Current Task"] = 9                     -- nobody waiting anywhere
+me["Object Hold"] = nil
+local realAtMachine = CarrySync._atMachine
+CarrySync._atMachine = function() return true end
+CarrySync.tickGuest(at(2.4))
+me["Object Hold"] = tape                         -- the scanned tape arrives between two looks
+aimFwd = { X = 0, Y = 1, Z = 0 }                 -- aimed at the tray, not at anybody
+tick(me)
+check("at a machine the host works, what a guest holds is held back wherever it aims - from the frame it arrives",
+      tape["can be Interact with"] == false)
+CarrySync._atMachine = function() return false end
+CarrySync.tickGuest(at(2.7))
+check("and got up from the machine, it can be thrown again", tape["can be Interact with"] == true)
+CarrySync._atMachine = realAtMachine
+aimFwd = { X = 1, Y = 0, Z = 0 }                 -- facing the customer again
+customer["Current Task"] = 7
+me["Object Hold"] = tape
+UE.findObject = findBoth
+CarrySync.tickGuest(at(3.0))
+
+-- The click the hold-back answers: the game calls Throw, which returns at
+-- once. Nothing left the hand, so nothing is "undone" (no hand animation).
+if threw then threw({ get = function() return tape end }, { get = function() return me end }) end
+CarrySync.fast(at(3.05))
+check("a throw the game refused is left alone: nothing re-attached, the hand not set again",
+      attaches == 0 and #holdSets == 0, ("%d attach(es), %d hand set(s)"):format(attaches, #holdSets))
+
+-- A throw that got through (the frame hook not there yet): loose and
+-- simulating here, still in this guest's hand on the host, a customer ahead.
+attachedTo = nil
+handSocket.children = {}
+tape["Simulated Physics"] = true
+me["Object Hold"] = nil
+if threw then threw({ get = function() return tape end }, { get = function() return me end }) end
+check("a throw of this guest's own is only noted by the hook", CarrySync.busy() == true and attaches == 0)
+CarrySync.fast(at(3.1))
+check("with a customer in front, the thing is back in the hand at once, its physics off first",
+      attaches == 1 and attachedTo == handSocket and physicsOff == 1 and tape["Simulated Physics"] == false,
+      ("%d attach(es), %d physics-off"):format(attaches, physicsOff))
+check("and this game's own record of the hand has it again", #holdSets == 1 and holdSets[1] == tape and not CarrySync.busy(),
+      ("%d hand set(s)"):format(#holdSets))
+
+-- No customer in front: a throw is a throw.
+customer.K2_GetActorLocation = function() return { X = 300, Y = -1200, Z = 90 } end      -- behind
+attachedTo = nil
+handSocket.children = {}
+tape["Simulated Physics"] = true
+if threw then threw({ get = function() return tape end }, { get = function() return me end }) end
+CarrySync.fast(at(3.5))
+check("with no customer in front, a throw is left to the host's answer as before", attaches == 1,
+      ("%d attach(es)"):format(attaches))
+
+-- Another player's throw is nothing of this guest's.
+if threw then threw({ get = function() return tape end }, { get = function() return other end }) end
+check("another player's throw is not noted", CarrySync.busy() == false)
+
+os.clock = realClock
+UE.findObject = realFindObject
+hostPC.Pawn = savedPawn
+H.staticObjects[TICK_FN], H.staticObjects[THROW_FN] = nil, nil
+H.world.objects["AI_Client_Character_C"] = nil
+H.theWorld.NetDriver.ServerConnection = nil
+UE._resetLookups()
+CarrySync.reset()
+UE.beginFrame()
+end)()
+
+-- ------------------------------------ carrying: the hand, the stack, the slots --
+-- REPORTED (17 Nov 2026, 1.9.4, the guest's screen): a fan of tapes in the
+-- left hand, one in the right, the counter "1/10". MEASURED: the guest's game
+-- had two tapes on the hand socket (the host: one in hand, one stacked), its
+-- own record of hand and stack empty, every shelf slot empty.
+;(function()
+print("\n-- carrying: the guest's hand, stack, counter, wheel and shelf slots are the host's --")
+local CarrySync = require("carrysync")
+CarrySync.reset()
+local function fname(s) return { ToString = function() return s end } end
+local function socket(name)
+    local s = H.obj("SceneComponent", { __isActor = false, children = {},
+        GetNumChildrenComponents = function(self) return #self.children end,
+        GetChildComponent = function(self, i) return self.children[i + 1] end })
+    s.GetFName = function() return fname(name) end
+    return s
+end
+local function array(list)
+    local a = { items = list or {} }
+    function a:ForEach(fn) for i, v in ipairs(self.items) do fn(i, { get = function() return v end }) end end
+    function a:Empty() self.items = {} end
+    function a:GetArrayNum() return #self.items end
+    return setmetatable(a, { __newindex = function(t, k, v)
+        if type(k) == "number" then rawget(t, "items")[k] = v else rawset(t, k, v) end
+    end })
+end
+local hand, stackSock = socket("AttachObject Socket"), socket("AttachObject Inventory Socket")
+local holdCalls = {}
+local me = H.obj("Player_Character_C", { ["AttachObject Socket"] = hand, ["AttachObject Inventory Socket"] = stackSock,
+    ["Objects Inventory"] = array({}), ["In Inspector"] = false,
+    K2_GetActorLocation = function() return { X = 880, Y = -1350, Z = 92 } end })
+me["Set Object Hold"] = function(self, o) holdCalls[#holdCalls + 1] = o self["Object Hold"] = o end
+hand.GetOwner, stackSock.GetOwner = function() return me end, function() return me end
+
+-- A tape of the host's: where it hangs here (`sock`, `rel`) and where the host has it.
+local function tape(sock, rel, hostSock, hostRel)
+    local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = rel })
+    local t = H.obj("videotape_C", { RootComponent = root, Role = 1,
+        AttachmentReplication = { AttachParent = me, AttachComponent = hostSock, AttachSocket = fname("None"),
+                                  LocationOffset = hostRel, RotationOffset = { Pitch = 0, Yaw = 0, Roll = 0 } } })
+    root.GetOwner = function() return t end
+    root.attached = sock
+    root.GetAttachParent = function(self) return self.attached end
+    root.K2_SetRelativeLocationAndRotation = function(self, loc) self.RelativeLocation = { X = loc.X, Y = loc.Y, Z = loc.Z } end
+    t.K2_GetActorLocation = function() return { X = 880, Y = -1350, Z = 160 } end
+    t.K2_AttachToComponent = function(_, comp)
+        if root.attached then
+            local kids = root.attached.children
+            for i = #kids, 1, -1 do if kids[i] == root then table.remove(kids, i) end end
+        end
+        root.attached = comp
+        comp.children[#comp.children + 1] = root
+    end
+    if sock then sock.children[#sock.children + 1] = root end
+    return t, root
+end
+local HANDPOS = { X = -68.5, Y = 21, Z = 8 }
+-- A: on the hand here, stacked (hidden) on the host. B: on the hand on both. C, D: the fan on both.
+local A, rootA = tape(hand, HANDPOS, stackSock, { X = 0, Y = 0, Z = -500 })
+local B = tape(hand, HANDPOS, hand, HANDPOS)
+local C = tape(stackSock, { X = -68.5, Y = -26.2, Z = -2.6 }, stackSock, { X = -68.5, Y = -26.2, Z = -2.6 })
+local D = tape(stackSock, { X = -68.5, Y = -21.0, Z = -1.6 }, stackSock, { X = -68.5, Y = -21.0, Z = -1.6 })
+me["Object Hold"] = A                                      -- this game's record: the wrong one, nothing stacked
+-- The counter is the HUD's own child (UI_Player_Interface "UI_InventoryHand"):
+-- reached through the HUD each time, never by listing every object of its
+-- class (a walk of every object) and never kept from one look to the next.
+local counted = {}
+local retiredHuds, savedHuds = {}, H.world.objects["UI_Player_Interface_C"]
+for _, o in pairs(H.byName) do
+    if o.__class == "UI_Player_Interface_C" and not o.__garbage then
+        retiredHuds[#retiredHuds + 1] = o
+        o.__dead, o.__garbage = true, true
+    end
+end
+H.world.objects["UI_Player_Interface_C"] = nil
+local counter = H.obj("UI_InventoryHand_C", { __isActor = false,
+    ["Update Inventory"] = function(_, ...) counted[#counted + 1] = { args = select("#", ...), hold = (...) } end })
+local hudWidget = H.spawn("UI_Player_Interface_C", { UI_InventoryHand = counter })
+local realFindAllOf = FindAllOf
+FindAllOf = function(name)
+    if name == "UI_InventoryHand_C" then error("listing every UI_InventoryHand_C walks every object (PROJECT.md 5)") end
+    return realFindAllOf(name)
+end
+UE._resetLookups()
+require("hud").find(true)
+
+local savedPawn = hostPC.Pawn
+hostPC.Pawn = me
+local realFindAll = UE.findAll
+local shelfAt = { X = 770, Y = -1350, Z = 0 }
+local slotTape = nil                                       -- the tape lying in the shelf's slot, here
+local slot = H.obj("Shelve_Container_C", { __isActor = false,
+    K2_GetComponentLocation = function() return { X = 789, Y = -1314, Z = 92 } end })
+local slot2 = H.obj("Shelve_Container_C", { __isActor = false,                 -- the next slot, 18 cm along
+    K2_GetComponentLocation = function() return { X = 789, Y = -1332, Z = 92 } end })
+local shelf = H.obj("Shelf_Movie_6Row_02_C", { K2_GetActorLocation = function() return shelfAt end,
+    ["All Selve Containers"] = { ForEach = function(_, fn)
+        fn(1, { get = function() return slot end })
+        fn(2, { get = function() return slot2 end })
+    end } })
+UE.findAll = function(short)
+    if short == "Shelve_Container_C" then error("listing every slot walks every object (1.9.2: 155 ms)") end
+    if short == "Shelve_C" then return { shelf } end
+    if short == "Cartridge_Base_C" then return slotTape and { slotTape } or {} end
+    return realFindAll(short)
+end
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE._resetLookups()
+local realClock = os.clock
+local t0 = realClock()
+local function at(dt) os.clock = function() return t0 + dt end return t0 + dt end
+
+UE.beginFrame()
+CarrySync.tickGuest(at(5))
+CarrySync.tickGuest(at(5.3))
+check("a tape on this guest's hand that the host has in the stack goes to the stack, at the host's place",
+      rootA.attached == stackSock and rootA.RelativeLocation.Z == -500 and #hand.children == 1,
+      ("on %s, Z %s, %d on the hand"):format(tostring(rootA.attached and rootA.attached:GetFName():ToString()),
+                                            tostring(rootA.RelativeLocation.Z), #hand.children))
+CarrySync.tickGuest(at(5.6))
+local inv = me["Objects Inventory"].items
+check("this game's record: the host's tape in hand (through the game's own setter)",
+      me["Object Hold"] == B and holdCalls[#holdCalls] == B, ("%d call(s)"):format(#holdCalls))
+check("and the stack in the fan's order, nearest the hand first, the hidden one last",
+      #inv == 3 and inv[1] == D and inv[2] == C and inv[3] == A,
+      ("%d stacked"):format(#inv))
+check("and the game's counter is told (1 + 3 of 10, as the base game shows), found through the HUD",
+      #counted == 1 and counted[1].hold == B, ("%d update(s)"):format(#counted))
+local calls = #holdCalls
+CarrySync.tickGuest(at(6))
+CarrySync.tickGuest(at(6.3))
+check("a record that agrees is left alone", #holdCalls == calls and #counted == 1,
+      ("%d setter call(s), %d update(s)"):format(#holdCalls - calls, #counted))
+
+
+-- Held up to look at (F): the record is this game's own while it looks.
+me["Object Hold"] = A
+me["In Inspector"] = true
+CarrySync.tickGuest(at(7))
+CarrySync.tickGuest(at(7.3))
+check("not while this guest inspects a tape (F)", me["Object Hold"] == A, "the record was changed")
+me["In Inspector"] = false
+me["Object Hold"] = B
+
+-- Empty-handed on the host, a tape in hand in this game's record: the
+-- setter is called WITH its (empty) argument, and the record is empty.
+local emptyArgs = nil
+local me2 = H.obj("Player_Character_C", { ["AttachObject Socket"] = socket("AttachObject Socket"),
+    ["AttachObject Inventory Socket"] = socket("AttachObject Inventory Socket"),
+    ["Objects Inventory"] = array({}), ["In Inspector"] = false,
+    K2_GetActorLocation = function() return { X = 0, Y = 0, Z = 92 } end })
+me2["Set Object Hold"] = function(self, ...) emptyArgs = select("#", ...) self["Object Hold"] = (...) end
+me2["Object Hold"] = H.obj("videotape_C", { Role = 1, AttachmentReplication = {} })
+hostPC.Pawn = me2
+UE.beginFrame()                                           -- forget the pawn this frame looked up
+CarrySync.tickGuest(at(7.6))
+CarrySync.tickGuest(at(7.9))
+check("a hand empty on the host empties this game's record (the setter gets its empty argument)",
+      me2["Object Hold"] == nil and emptyArgs == 1, ("args %s"):format(tostring(emptyArgs)))
+check("and the counter is told with its empty argument too (a call with none is undefined in UE4SS)",
+      #counted == 2 and counted[2].args == 1 and counted[2].hold == nil,
+      ("%d update(s), args %s"):format(#counted, tostring(counted[2] and counted[2].args)))
+hostPC.Pawn = me
+UE.beginFrame()
+
+-- The shelf beside this guest: the slot this game thinks empty holds the
+-- tape lying in it; the one it lists as holding a tape now on someone, not.
+local sroot = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = 789, Y = -1314, Z = 92 } })
+slotTape = H.obj("videotape_C", { RootComponent = sroot, Role = 1 })
+slotTape.K2_GetActorLocation = function() return sroot.RelativeLocation end
+slotTape.GetAttachParentActor = function() return nil end
+slot2["Object owning of this container"] = slotTape       -- this game put it in the next slot; it lies in the first
+for dt = 8, 8.5, 0.25 do CarrySync.tickGuest(at(dt)) end      -- beside a shelf: the first look at it (within 0.5 s)
+check("a shelf slot this game thinks empty holds the tape lying in it (as on the host)",
+      slot["Object owning of this container"] == slotTape, tostring(slot["Object owning of this container"]))
+check("and the next slot, 18 cm away, no longer lists that tape", slot2["Object owning of this container"] == nil,
+      tostring(slot2["Object owning of this container"]))
+sroot.AttachParent = hand                                 -- taken: now on someone
+slotTape.GetAttachParentActor = function() return me end
+for dt = 10, 11, 0.25 do CarrySync.tickGuest(at(dt)) end
+check("and is empty again once that tape is on someone", slot["Object owning of this container"] == nil,
+      tostring(slot["Object owning of this container"]))
+
+-- Nothing of the engine's is kept from one pass to the next. That tape is
+-- destroyed and collected (a customer rented it) and another lies in the
+-- slot: a reference kept from an earlier pass would now point into freed
+-- memory (the 1.7.0 guest crashes). Every touch of the dead one is counted.
+local touched = {}
+local gone = slotTape
+for k in pairs(gone) do gone[k] = nil end
+setmetatable(gone, { __index = function(_, k) touched[#touched + 1] = tostring(k) return nil end })
+local nroot = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = 789, Y = -1314, Z = 92 } })
+slotTape = H.obj("videotape_C", { RootComponent = nroot, Role = 1 })
+slotTape.K2_GetActorLocation = function() return nroot.RelativeLocation end
+slotTape.GetAttachParentActor = function() return nil end
+for dt = 12, 17, 0.25 do UE.beginFrame() CarrySync.tickGuest(at(dt)) end       -- each tape's turn comes within 4 s
+check("a tape destroyed since the last pass is never touched again (the list is asked for afresh)",
+      #touched == 0 and slot["Object owning of this container"] == slotTape,
+      ("touched %d time(s): %s"):format(#touched, table.concat(touched, ", ")))
+-- STILL OPEN: rare slot passes of 10-18 ms in the game. Whether those are the
+-- full passes is for the game to say: rt.diag keeps the longest of each kind apart.
+check("rt.diag tells the longest full slot pass from the longest of the others",
+      (CarrySync._stats().slotFull or 0) >= 1 and CarrySync.statusLines()[1]:find("full pass", 1, true) ~= nil
+      and CarrySync._stats().slotCostPart ~= nil,
+      CarrySync.statusLines()[1])
+
+-- Each part has its own crash switch (safety.lua): the slot pass failing again
+-- and again is switched off by itself, and the hands are still put right.
+local Safety = require("safety")
+local SLOT_OP = "filling a guest's shelf slots from the tapes that lie in them (guest)"
+local findAllBeforeBoom = UE.findAll
+UE.findAll = function(short)
+    if short == "Cartridge_Base_C" then error("the slot pass fails") end
+    return findAllBeforeBoom(short)
+end
+for dt = 18, 26, 0.5 do UE.beginFrame() CarrySync.tickGuest(at(dt)) end        -- the tapes' turn is one pass in four
+UE.findAll = findAllBeforeBoom
+A:K2_AttachToComponent(hand)                              -- this game puts A on the hand again; the host: stacked
+for dt = 27, 28, 0.25 do UE.beginFrame() CarrySync.tickGuest(at(dt)) end
+check("the slot pass failing again and again switches off only itself: the hands are still put right",
+      Safety.isBlocked(SLOT_OP) and not Safety.isBlocked("matching what a guest carries to the host (guest)")
+      and rootA.attached == stackSock,
+      ("slots blocked %s, A on %s"):format(tostring(Safety.isBlocked(SLOT_OP)),
+                                           tostring(rootA.attached and rootA.attached:GetFName():ToString())))
+Safety.reset()
+
+-- The mouse wheel: the guest's game turned its stack; the host turns its copy
+-- as often - counted, so a repeat or a resend is not a second turn.
+local turned = 0
+local gp = H.obj("Player_Character_C", {})
+gp["Scroll Intenvory to set next Object Hold"] = function() turned = turned + 1 end
+local gpc = H.obj("Core_Player_Controller_C", {})
+local function asGuestStub(_, fn) fn() return true, 0 end
+CarrySync.onGuestScroll(gpc, gp, { Pitch = 0, Yaw = 1, Roll = 125 }, asGuestStub)
+CarrySync.onGuestScroll(gpc, gp, { Pitch = 0, Yaw = 1, Roll = 125 }, asGuestStub)   -- the resend
+check("a guest's turn of the wheel turns the host's copy of its stack once, a resend not again", turned == 1,
+      ("%d turn(s)"):format(turned))
+CarrySync.onGuestScroll(gpc, gp, { Pitch = 0, Yaw = 4, Roll = 125 }, asGuestStub)   -- two packets lost on the way
+check("turns whose packets were lost are made up from the count", turned == 4, ("%d turn(s)"):format(turned))
+
+-- MEASURED (2 Dec 2026, the user stacking and putting away on a guest through
+-- 150 ms / 10% loss, clicks every 0.4-0.9 s): hand and stack agreed before 25
+-- of 35 clicks - the record was only put right SETTLE (1.2 s) after the LAST
+-- press, which a player who keeps clicking never gets to. The host answers
+-- each press with its counts; answered, and the host's record here caught up
+-- with them, the guest is put right before the next click.
+do
+    local Chan = require("rpcchan")
+    local function wrongRecord() me["Object Hold"] = A end   -- host: B in hand, D, C, A stacked
+    -- A burst: a press every 0.5 s, each answered 0.2 s later.
+    local fixedAt, misses = {}, 0
+    for i = 1, 6 do
+        local t = 40 + (i - 1) * 0.5
+        wrongRecord()
+        at(t)
+        CarrySync.pressed()
+        CarrySync.sent(100 + i)
+        CarrySync.tickGuest(at(t + 0.1))
+        if me["Object Hold"] ~= A then misses = misses + 1 end      -- corrected before the answer: wrong
+        at(t + 0.2)
+        CarrySync._onAnswer({ s = tostring(100 + i), h = "1", n = "3" })
+        CarrySync.tickGuest(at(t + 0.21))
+        if me["Object Hold"] == B then fixedAt[#fixedAt + 1] = i end
+    end
+    check("a burst of clicks 0.5 s apart: nothing is corrected while a press is unanswered",
+          misses == 0, ("%d corrected early"):format(misses))
+    check("and the record is the host's 10 ms after each answer - before the next click, every time",
+          #fixedAt == 6, ("%d of 6"):format(#fixedAt))
+    -- An answer whose counts the replicated record here has not caught up with yet: wait.
+    wrongRecord()
+    at(44.0)
+    CarrySync.pressed()
+    CarrySync.sent(120)
+    at(44.2)
+    CarrySync._onAnswer({ s = "120", h = "1", n = "4" })
+    CarrySync.tickGuest(at(44.21))
+    CarrySync.tickGuest(at(44.5))
+    check("answered, but the host's tapes have not all arrived here: left alone", me["Object Hold"] == A, "corrected")
+    CarrySync.tickGuest(at(45.3))
+    CarrySync.tickGuest(at(45.6))
+    check("and put right SETTLE after the press all the same (two looks in a row, as before)", me["Object Hold"] == B, "never corrected")
+    -- Two presses out, the answer to the first only (the second's is late or lost).
+    wrongRecord()
+    at(46.0)
+    CarrySync.pressed() CarrySync.sent(121)
+    at(46.3)
+    CarrySync.pressed() CarrySync.sent(122)
+    at(46.4)
+    CarrySync._onAnswer({ s = "121", h = "1", n = "3" })
+    CarrySync.tickGuest(at(46.45))
+    check("one press answered and a later one not: still left alone (that click's own result is on its way)",
+          me["Object Hold"] == A, "corrected")
+    CarrySync._onAnswer({ s = "122", h = "1", n = "3" })
+    CarrySync.tickGuest(at(46.6))
+    check("answered too: put right", me["Object Hold"] == B, "not corrected")
+    -- A press whose answer never comes (the host did not act on it) holds nothing up past SETTLE.
+    wrongRecord()
+    at(48.0)
+    CarrySync.pressed() CarrySync.sent(123)
+    CarrySync.tickGuest(at(48.5))
+    check("a press with no answer: nothing before SETTLE", me["Object Hold"] == A, "corrected")
+    CarrySync.tickGuest(at(49.3))
+    CarrySync.tickGuest(at(49.6))
+    check("and the old way after it", me["Object Hold"] == B, "not corrected")
+    check("hud.lua is told a press is out, and told when it is not",
+          (function() at(50.0) CarrySync.pressed() CarrySync.sent(124) return CarrySync.awaitingAnswer() end)() == true
+          and (function() CarrySync._onAnswer({ s = "124", h = "1", n = "3" }) return CarrySync.awaitingAnswer() end)() == false)
+    CarrySync.tickGuest(at(51.5))
+    -- The host's side: the answer carries the guest pawn's counts on the host.
+    local sentTo = {}
+    local sendWas = Chan.sendTo
+    Chan.sendTo = function(pc, t, f) sentTo[#sentTo + 1] = { pc = pc, t = t, f = f } return true end
+    local forced = 0
+    local function item() return H.obj("videotape_C", { ForceNetUpdate = function() forced = forced + 1 end }) end
+    local hp = H.obj("Player_Character_C", { ["Object Hold"] = item(), ["Objects Inventory"] = array({ item(), item() }),
+        ForceNetUpdate = function() forced = forced + 1 end })
+    local gpc = H.obj("Core_Player_Controller_C", { Pawn = hp })
+    CarrySync.answer(gpc, 7)
+    Chan.sendTo = sendWas
+    check("the host answers a guest's press with that guest's hand and stack, and sends them at once",
+          #sentTo == 1 and sentTo[1].t == "ca" and sentTo[1].f.s == "7" and sentTo[1].f.h == "1" and sentTo[1].f.n == "2"
+          and forced == 4, sentTo[1] and ("%s h=%s n=%s, %d forced"):format(sentTo[1].t, sentTo[1].f.h, sentTo[1].f.n, forced) or "nothing sent")
+end
+
+os.clock = realClock
+UE.findAll = realFindAll
+hostPC.Pawn = savedPawn
+H.theWorld.NetDriver.ServerConnection = nil
+FindAllOf = realFindAllOf
+hudWidget.__dead, hudWidget.__garbage = true, true
+H.world.objects["UI_Player_Interface_C"] = savedHuds
+for _, o in ipairs(retiredHuds) do o.__dead, o.__garbage = nil, nil end
+UE._resetLookups()
+CarrySync.reset()
+UE.beginFrame()
+end)()
+
+-- ---------------------------------------- the till: a guest's own bills --
+-- REPORTED (17 Nov 2026): counting change as a guest "felt wrong" and was
+-- "very laggy". The game's own click on a drawer stack spawns the bill and
+-- then asks for the GameMode before anything else (bp/CheckOut.txt @3313): on
+-- a guest it stops there, the bill left lying on its stack. tillmoney.lua
+-- finishes the click with the game's own functions and swaps the host's bill
+-- in unseen.
+;(function()
+print("\n-- till money: a guest's own bill slides at once; the host's copy is swapped in unseen --")
+local TillMoney = require("tillmoney")
+TillMoney.reset()
+local function array(list)
+    local a = { items = list or {} }
+    function a:ForEach(fn) for i, v in ipairs(self.items) do fn(i, { get = function() return v end }) end end
+    function a:Empty() self.items = {} end
+    return setmetatable(a, { __newindex = function(self, k, v)
+        if type(k) == "number" then rawget(self, "items")[k] = v else rawset(self, k, v) end
+    end })
+end
+local about = {}                                           -- every bill and coin in this game
+local function money(role, at)
+    local m = H.obj("Money_5bucks_C", { Role = role, bHidden = false, at = at })
+    m.K2_GetActorLocation = function(self) return self.at end
+    m.SetActorEnableCollision = function(self, on) self.collision = on end
+    m.SetActorHiddenInGame = function(self, hidden) self.bHidden = hidden end
+    m.K2_DestroyActor = function(self) self.__dead = true end
+    m.GetTransform = function(self)
+        return { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = self.at, Scale3D = { X = 1, Y = 1, Z = 1 } }
+    end
+    m["Move object to locations"] = function(self, who, path, times) self.slide = { who = who, path = path, times = times } end
+    m["Play Moving Sound"] = function(self) self.moved = true end
+    m["Play Deposit Sound"] = function(self) self.landed = true end
+    about[#about + 1] = m
+    return m
+end
+local STACK = { X = 1708, Y = -1573, Z = 98 }
+local stack = money(3, STACK)
+local onTable = array({})
+local displays = 0
+local co = H.obj("CheckOut_C", { ["Array Money Base ref"] = array({ stack }), ["Array of Spawned Money on table ref"] = onTable,
+    ["Actual Payback"] = 0, ["Money to Payback"] = 900 })
+co["Adjust Payback Money value"] = function(self, _, add) self["Actual Payback"] = self["Actual Payback"] + (add and 500 or -500) end
+co["Refresh Display"] = function() displays = displays + 1 end
+co["Return Stack Height"] = function(_, out)
+    out.Rotation, out.Translation, out.Scale3D = { X = 0, Y = 0, Z = 0, W = 1 }, { X = 1670, Y = -1519, Z = 90 }, { X = 1, Y = 1, Z = 1 }
+end
+local realFindAll, realFindFirst = UE.findAll, UE.findFirst
+UE.findAll = function(short)
+    if short == "Money_Base_C" then
+        local live = {}
+        for _, m in ipairs(about) do if not m.__dead then live[#live + 1] = m end end
+        return live
+    end
+    return realFindAll(short)
+end
+UE.findFirst = function(short) if short == "CheckOut_C" then return co end return realFindFirst(short) end
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE._resetLookups()
+local realClock = os.clock
+local t0 = realClock()
+local function at(dt) os.clock = function() return t0 + dt end return t0 + dt end
+at(0)
+UE.beginFrame()
+
+-- The game's own click, as far as it gets on a guest: a new bill on the stack.
+local bill = money(3, { X = STACK.X, Y = STACK.Y, Z = STACK.Z })
+TillMoney._finishLeft(co, stack)
+local s = bill.slide
+check("the bill the game's own click left on the stack goes on the till's list, and the change counted follows",
+      onTable.items[1] == bill and co["Actual Payback"] == 500 and displays >= 1 and co["User can close the Cash Drawer"] == false,
+      ("listed %s, counted %s, %d redraw(s)"):format(tostring(onTable.items[1] == bill), tostring(co["Actual Payback"]), displays))
+check("it slides onto the counter with the game's own animation: up off the stack, across, down, 0.1 / 0.2 / 0.1 s",
+      s ~= nil and s.who == bill and #s.path == 3 and s.path[1].Translation.Z == 106 and s.path[1].Translation.X == 1708
+      and s.path[2].Translation.Z == 98 and s.path[2].Translation.X == 1670 and s.path[3].Translation.Z == 90
+      and s.times[1] == 0.1 and s.times[2] == 0.2 and s.times[3] == 0.1 and bill.moved == true and bill.collision == false,
+      s and ("%d waypoint(s)"):format(#s.path) or "no slide")
+check("the host's older numbers wait a moment after the click, and no longer", TillMoney.holding() == true, "not held")
+at(0.5)
+check("and no longer than that", TillMoney.holding() == false, "still held")
+
+-- The host's own bill arrives, in the middle of its slide: hidden here, and solid no more.
+local copy = money(1, { X = 1690, Y = -1545, Z = 101 })
+UE.beginFrame()
+TillMoney.tickGuest(at(0.55))
+check("the host's bill is hidden as it arrives - this guest's twin already lies where it will lie",
+      copy.bHidden == true and copy.collision == false and bill.bHidden == false and bill.landed == true,
+      ("copy hidden %s, twin landed %s"):format(tostring(copy.bHidden), tostring(bill.landed)))
+-- Somebody else's bill (no twin of this guest's): left as it is.
+local theirs = money(1, { X = 1660, Y = -1519, Z = 90 })
+UE.beginFrame()
+TillMoney.tickGuest(at(1.0))
+check("a bill of the host's with no twin here (someone else's counting) stays visible", theirs.bHidden == false, "hidden")
+theirs.__dead = true
+
+-- The host takes its bill back, or clears the counter: the twin goes with it.
+copy.__dead = true
+UE.beginFrame()
+TillMoney.tickGuest(at(1.5))
+check("the host's bill gone takes the twin with it, off the till's list too",
+      bill.__dead == true and #onTable.items == 0, ("twin gone %s, %d listed"):format(tostring(bill.__dead), #onTable.items))
+
+-- A click the host never made a bill for (lost, or the store could not pay it).
+local bill2 = money(3, { X = STACK.X, Y = STACK.Y, Z = STACK.Z })
+UE.beginFrame()
+at(2.0)
+TillMoney._finishLeft(co, stack)
+UE.beginFrame()
+TillMoney.tickGuest(at(3.0))
+check("a twin waits for the host's bill", bill2.__dead ~= true and onTable.items[1] == bill2, "taken off too soon")
+UE.beginFrame()
+TillMoney.tickGuest(at(5.0))
+check("and is taken off the counter again when the host never makes one",
+      bill2.__dead == true and #onTable.items == 0, ("gone %s, %d listed"):format(tostring(bill2.__dead), #onTable.items))
+
+-- ONLY ONE MADE AFTER THE CLICK (found reading the code, 2 Dec 2026): a bill
+-- of the host's that already lay on the counter when this guest clicked was
+-- taken for the click's copy and hidden - and the real copy, arriving after,
+-- stayed in view beside the twin.
+local early = money(1, { X = 1660, Y = -1519, Z = 90 })        -- the host's, on the counter already
+local bill3 = money(3, { X = STACK.X, Y = STACK.Y, Z = STACK.Z })
+UE.beginFrame()
+at(6.0)
+TillMoney._finishLeft(co, stack)
+UE.beginFrame()
+TillMoney.tickGuest(at(6.1))
+check("a bill of the host's already on the counter at the click is not taken for that click's copy",
+      early.bHidden == false and bill3.__dead ~= true and TillMoney._twins()[1] and TillMoney._twins()[1].copy == nil,
+      ("the earlier bill hidden %s"):format(tostring(early.bHidden)))
+local copy3 = money(1, { X = 1690, Y = -1545, Z = 101 })
+UE.beginFrame()
+TillMoney.tickGuest(at(6.3))
+check("the one the host makes after the click is, and the earlier one stays in view",
+      copy3.bHidden == true and early.bHidden == false and bill3.bHidden == false,
+      ("copy hidden %s, earlier hidden %s"):format(tostring(copy3.bHidden), tostring(early.bHidden)))
+
+os.clock = realClock
+UE.findAll, UE.findFirst = realFindAll, realFindFirst
+H.theWorld.NetDriver.ServerConnection = nil
+TillMoney.reset()
+UE._resetLookups()
+UE.beginFrame()
+end)()
+
+-- ------------------------------------- the native frame: off unless asked --
+-- RewindNative 4 can hand UE4SS a callback for every engine tick; all it runs
+-- yet is a dev probe, and it has not been recorded as run in the game. A boot
+-- with config.lua saying nothing about it must not register it (main.lua).
+-- (A function of its own: the main chunk is at Lua's limit of 200 locals.)
+;(function()
+    print("\n-- the native per-frame callback --")
+    local NativeF = require("native")
+    NativeF._fake({ rt_frame_stats = function() return 0, 0, 0, 0, 0, 0, 0, 0, 0 end })
+    local f = NativeF.frameStats()
+    check("the mod's boot does not register the native per-frame callback unless config.lua asks for it",
+          f ~= nil and f.registered == false and tostring(f.why):find("NativeFrame", 1, true) ~= nil,
+          f and tostring(f.why) or "no stats")
+    NativeF._fake(nil)
+end)()
+
+-- REPORTED (3 Dec 2026): "check out is still glitchy when they place stuff and
+-- when it gets scanned". MEASURED: on the guest the counter items moved every
+-- 118-228 ms in 25 cm jumps (the host: every 11 ms) - a prop is sent ten times
+-- a second. While the game glides a thing ("Move object to locations") the
+-- host sends it sixty times a second, for the glide's own length, then not.
+;(function()
+    print("\n-- a glide, sent oftener --")
+    local Machines = require("machines")
+    local FN = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C:Move object to locations"
+    H.staticObjects[FN] = H.obj("Function", { __isActor = false, GetAddress = function() return 0x5150 end })
+    local FN1 = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C:Move object to a location"
+    H.staticObjects[FN1] = H.obj("Function", { __isActor = false, GetAddress = function() return 0x5151 end })
+    local conn = H.theWorld.NetDriver.ServerConnection
+    H.theWorld.NetDriver.ServerConnection = nil
+    local clockWas, t = os.clock, 1.0e7
+    os.clock = function() return t end
+    local forced = 0
+    local item = H.obj("Product_Snack_C", { NetUpdateFrequency = 10.0, MinNetUpdateFrequency = 2.0,
+        ForceNetUpdate = function() forced = forced + 1 end })
+    local findWas = UE.findObject
+    UE.findObject = function(p) if p == UE.pathOf(item) then return item end return findWas(p) end
+    Machines.tickHost(t)
+    local hook = H.hooks[FN]
+    local times = { ForEach = function(_, fn) fn(1, 0.6) fn(2, 0.5) end }
+    if hook then hook(item, {}, times) end
+    check("a thing the host's game glides (the counter, the scan to the bag) is sent sixty times a second",
+          hook ~= nil and item.NetUpdateFrequency == 60 and item.MinNetUpdateFrequency == 30 and forced == 1,
+          tostring(hook ~= nil) .. " " .. tostring(item.NetUpdateFrequency) .. " " .. forced)
+    t = t + 1.0
+    Machines.tickHost(t)
+    local still = item.NetUpdateFrequency
+    t = t + 1.0
+    Machines.tickHost(t)
+    check("... for the length of its glide, and then as it was",
+          still == 60 and item.NetUpdateFrequency == 10.0 and item.MinNetUpdateFrequency == 2.0
+          and next(Machines._gliding()) == nil, tostring(still) .. " " .. tostring(item.NetUpdateFrequency))
+    -- The scanner's glide to one place (Scanner.txt @1130): its one time.
+    local one = H.hooks[FN1]
+    if one then one(item, item, nil, nil, {}, 0.5, {}) end
+    local boosted1 = item.NetUpdateFrequency
+    t = t + 0.95
+    Machines.tickHost(t)
+    check("... and the scanner's glide to one place, for its one time",
+          one ~= nil and boosted1 == 60 and item.NetUpdateFrequency == 10.0,
+          tostring(one ~= nil) .. " " .. tostring(boosted1) .. " " .. tostring(item.NetUpdateFrequency))
+    H.staticObjects[FN1] = nil
+    UE.findObject = findWas
+    os.clock = clockWas
+    H.theWorld.NetDriver.ServerConnection = conn
+    H.staticObjects[FN] = nil
+end)()
+
+-- REPORTED (3 Dec 2026, a guest): "when they place tapes and other stuff down
+-- its still laggy". MEASURED: the host moved each placed thing every 11-13 ms,
+-- the guest every 112-123 ms in jumps of 25 cm and more - a prop reaches a
+-- guest ten times a second, and the engine draws it where each update puts
+-- it. The guest now draws the glide itself between the host's updates
+-- (propsmooth.lua), and leaves alone what jumped, what something holds, and
+-- what its own game moves.
+;(function()
+    print("\n-- things the host moves glide on a guest's screen --")
+    local PS = require("propsmooth")
+    PS.reset()
+    local conn = H.theWorld.NetDriver.ServerConnection
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+    local function item(x, y, z)
+        local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = x, Y = y, Z = z },
+            RelativeRotation = { Pitch = 0, Yaw = 0, Roll = 0 }, flushes = 0 })
+        root.SetAbsolute = function(self) self.flushes = self.flushes + 1 end
+        return H.obj("videotape_C", { RootComponent = root, bHidden = false, ["can be Pick Up"] = true }), root
+    end
+    local a, root = item(100, 0, 60)
+    local path = UE.pathOf(a)
+    PS._track(path, 100, 0, 60, 0, 0, 0, 10.0)
+    PS._frame(10.0)
+    local still = root.flushes
+    root.RelativeLocation = { X = 130, Y = 0, Z = 60 }
+    root.RelativeRotation = { Pitch = 0, Yaw = 20, Roll = 0 }
+    PS._frame(10.1)
+    local x1 = root.RelativeLocation.X
+    PS._frame(10.15)
+    local x2, yaw2 = root.RelativeLocation.X, root.RelativeRotation.Yaw
+    PS._frame(10.21)
+    local x3, yaw3 = root.RelativeLocation.X, root.RelativeRotation.Yaw
+    check("an update from the host is drawn as a glide from where the thing was to where the host put it, ending exactly there",
+          still == 0 and x1 == 100 and math.abs(x2 - 115) < 0.01 and math.abs(yaw2 - 10) < 0.01
+          and x3 == 130 and yaw3 == 20 and root.flushes == 3,
+          ("%s %s %s %s %s flushes=%d"):format(tostring(still), tostring(x1), tostring(x2), tostring(x3), tostring(yaw2), root.flushes))
+    local fl = root.flushes
+    root.RelativeLocation = { X = 430, Y = 0, Z = 60 }
+    PS._frame(10.3)
+    check("a thing put somewhere else (a jump of more than 2 m) is not glided there",
+          root.RelativeLocation.X == 430 and root.flushes == fl, tostring(root.flushes - fl))
+    root.RelativeLocation = { X = 460, Y = 0, Z = 60 }
+    PS._frame(10.4)
+    root.AttachParent = H.obj("SceneComponent", { __isActor = false })
+    root.RelativeLocation = { X = 5, Y = 0, Z = 0 }
+    local flA = root.flushes
+    PS._frame(10.42)
+    PS._frame(10.5)
+    check("a thing taken into a hand or a basket mid-glide is left to what holds it",
+          root.RelativeLocation.X == 5 and root.flushes == flA and PS._tracked()[path].held == true,
+          tostring(root.RelativeLocation.X))
+    -- ... and when the basket lets go (a customer laying it on the counter),
+    -- where it is is where it starts, and the next update is glided.
+    root.AttachParent = nil
+    root.RelativeLocation = { X = 1561, Y = -1520, Z = 60 }
+    PS._frame(10.6)
+    local flB = root.flushes
+    root.RelativeLocation = { X = 1581, Y = -1514, Z = 78 }
+    PS._frame(10.7)
+    local xs = root.RelativeLocation.X
+    PS._frame(10.75)
+    local xm = root.RelativeLocation.X
+    check("a thing a customer takes out of the basket glides up to the counter from its first update",
+          root.flushes == flB + 2 and xs == 1561 and xm > 1561 and xm < 1581 and PS._tracked()[path].held == false,
+          ("%s %s flushes+%d"):format(tostring(xs), tostring(xm), root.flushes - flB))
+    check("... and on the guest it can be scanned there but not picked up, as on the host",
+          a["can be Pick Up"] == false, tostring(a["can be Pick Up"]))
+    local b, rootB = item(0, 0, 0)
+    b["Timeline Move Animation"] = H.obj("TimelineComponent", { __isActor = false, IsPlaying = function() return true end })
+    PS._track(UE.pathOf(b), 0, 0, 0, 0, 0, 0, 11.0)
+    rootB.RelativeLocation = { X = 20, Y = 0, Z = 0 }
+    PS._frame(11.0)
+    check("a thing the guest's own game is moving is left to it",
+          rootB.RelativeLocation.X == 20 and rootB.flushes == 0, tostring(rootB.flushes))
+    -- Which things: the ones near the checkout, found by one query - not
+    -- what a hand holds, not a hidden one.
+    PS.reset()
+    local KSL = "/Script/Engine.Default__KismetSystemLibrary"
+    local PICK = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C"
+    local loose = item(1000, 0, 90)
+    local held, heldRoot = item(1010, 0, 90)
+    heldRoot.AttachParent = H.obj("SceneComponent", { __isActor = false, GetOwner = function() return H.byName["basket_owner"] end })
+    local me = H.obj("Player_Character_C", {})
+    local mineItem, mineRoot = item(1030, 0, 90)
+    mineRoot.AttachParent = H.obj("SceneComponent", { __isActor = false, GetOwner = function() return me end })
+    local hidden = item(1020, 0, 90)
+    hidden.bHidden = true
+    local asked = {}
+    H.staticObjects[KSL] = H.obj("KismetSystemLibrary", { __isActor = false,
+        SphereOverlapActors = function(_, ctx, at, reach, types, cls, ignore, out)
+            asked[#asked + 1] = reach
+            out[1], out[2], out[3], out[4] = loose, held, hidden, mineItem
+            return true
+        end })
+    H.staticObjects[PICK] = H.obj("Class", { __isActor = false })
+    local till = H.spawn("CheckOut_C", { K2_GetActorLocation = function() return { X = 1000, Y = 0, Z = 90 } end })
+    local pcWas, pawnWas = UE.GetPlayerController, UE.GetPawn
+    UE.GetPlayerController = function() return H.obj("PlayerController", { PlayerCameraManager = H.obj("PlayerCameraManager", {
+        __isActor = false, GetCameraLocation = function() return { X = 900, Y = 0, Z = 150 } end }) }) end
+    UE.GetPawn = function() return me end
+    PS.tickGuest(20.0)
+    local t = PS._tracked()
+    check("a guest follows the things by the checkout - loose, or in a customer's basket - not a hidden one, nor its own",
+          asked[1] == 300.0 and t[UE.pathOf(loose)] ~= nil and t[UE.pathOf(held)] ~= nil and t[UE.pathOf(held)].held
+          and t[UE.pathOf(hidden)] == nil and t[UE.pathOf(mineItem)] == nil,
+          table.concat(asked, ",") .. " asked")
+    UE.GetPlayerController, UE.GetPawn = pcWas, pawnWas
+    H.world.objects["CheckOut_C"] = nil
+    H.staticObjects[KSL], H.staticObjects[PICK] = nil, nil
+    H.theWorld.NetDriver.ServerConnection = conn
+    PS.reset()
+end)()
+
 -- --------------------------------------------------------------- verdict --
 
 print("")
+do
+print("\n-- the dev bridge: no hooks on the engine's own functions --")
+-- MEASURED (3 Dec 2026): a bridge snippet's hook on AudioComponent:Play froze both games.
+local Bridge = require("devbridge")
+local okNative, errNative = pcall(Bridge._guardedHook, "/Script/Engine.AudioComponent:Play", function() end)
+check("a snippet's hook on an engine (native) function is refused",
+      not okNative and tostring(errNative):find("engine's own functions", 1, true) ~= nil
+      and H.hooks["/Script/Engine.AudioComponent:Play"] == nil, tostring(errNative))
+local bpPath = "/Game/VideoStore/core/pawn/Player_Character.Player_Character_C:ReceiveTick"
+local had = H.hooks[bpPath]
+local okBp = pcall(Bridge._guardedHook, bpPath, function() end)
+check("a hook on a Blueprint function still goes through", okBp and H.hooks[bpPath] ~= nil, tostring(okBp))
+H.hooks[bpPath] = had
+end
+
 if #failures > 0 then
     print(("%d CHECK(S) FAILED:"):format(#failures))
     for _, f in ipairs(failures) do print("   " .. f) end

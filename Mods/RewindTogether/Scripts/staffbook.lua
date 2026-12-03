@@ -113,6 +113,7 @@ local stats = { sent = 0, hired = 0, fired = 0, jobs = 0, refused = 0, cardsDraw
 local function round(v) return math.floor((tonumber(v) or 0) + 0.5) end
 
 local function nameOf(o)
+    if not UE.valid(o) then return nil end     -- a null object's name is a crash, not an error (carrysync.lua)
     local n = nil
     pcall(function() n = o:GetFName():ToString() end)
     return n

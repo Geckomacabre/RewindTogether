@@ -194,6 +194,39 @@ public class DiscordPresenceTests
         Assert.Equal(AppId, discord.ClientId);
     }
 
+    [Fact]
+    public async Task Another_program_on_discords_pipe_that_answers_garbage_is_not_a_connection_and_does_not_throw()
+    {
+        // Before: JsonNode.Parse's JsonException left TryConnect - and the status thread, which
+        // does not catch it, so the whole launcher went down.
+        string prefix = $"rt-test-notdiscord-{Guid.NewGuid():N}-";
+        using var server = new NamedPipeServerStream(prefix + "0", PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var serve = Task.Run(() =>
+        {
+            try
+            {
+                server.WaitForConnection();
+                DiscordIpcClient.Read(server);                                   // the handshake
+                byte[] body = System.Text.Encoding.UTF8.GetBytes("hello, I am not Discord");
+                var frame = new byte[8 + body.Length];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(0, 4), DiscordIpcClient.OpFrame);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4, 4), body.Length);
+                body.CopyTo(frame, 8);
+                server.Write(frame);
+                server.Flush();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+        });
+
+        using var client = new DiscordIpcClient(AppId, prefix);
+        Assert.False(client.TryConnect(100));
+        Assert.False(client.Connected);
+        await serve.WaitAsync(TimeSpan.FromSeconds(2));
+
+        var garbage = new MemoryStream(new byte[] { 1, 0, 0, 0, 3, 0, 0, 0, (byte)'x', (byte)'y', (byte)'z' });
+        Assert.Throws<IOException>(() => DiscordIpcClient.Read(garbage));
+    }
+
     // ------------------------------------------------------------------ the service
 
     private static DiscordPresenceService Service(FakeDiscord discord) =>

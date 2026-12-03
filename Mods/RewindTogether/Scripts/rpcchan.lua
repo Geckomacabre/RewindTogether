@@ -223,10 +223,14 @@ local function dispatch(str)
     inbox[#inbox + 1] = { msgType, fields }
 end
 
+local Prof = require("prof")
+
 local function deliver(msgType, fields)
     local fn = handlers[msgType]
     if fn then
+        local m = Prof.on and Prof.clock() or nil
         Log.guard("rpc channel " .. msgType, fn, fields)
+        if m then Prof.lap("message " .. msgType, m) end
     else
         Log.debug("rpc channel: no handler for '%s'", msgType)
     end
@@ -303,18 +307,232 @@ local UPSTREAM_MARK = 77.25
 local MARK_TOLERANCE = 0.05
 
 -- Guest actions ride the same RPC with Roll = ACTION_BASE + code (1..ACTION_MAX),
--- far from both 0 and the legacy mark. Sent twice; repeats of the same action
--- from the same guest inside ACTION_COLLAPSE are one press. The two copies
--- leave in the same frame (sendAction), so the window only has to cover
--- them: at 0.12 s it also swallowed real clicks - counting change out of the
--- drawer is click-click-click, and a dropped click on the host left the
--- guest's own drawer ahead of the host's (live test, 16 Oct 2026).
+-- far from both 0 and the legacy mark.
 local ACTION_BASE     = 100
 local ACTION_MAX      = 40
-local ACTION_REPEATS  = 2
-local ACTION_COLLAPSE = 0.04
 local actionHandler   = nil
-local lastAction      = {}
+
+--[[
+    THE COPIES TRAVEL APART, AND ARE NUMBERED. The RPC is unreliable: a lost
+    packet is a lost press. The two copies used to be sent one after the other
+    in the same frame - and the engine puts a frame's calls in one packet, so
+    one lost packet lost both. SEEN (17 Nov 2026, 1% simulated loss): a
+    guest's click on a customer that the host never replayed. MEASURED
+    (18 Nov, two copies of the game, 10% loss each way, 150 clicks 150 ms
+    apart): 21 never reached the host.
+
+    Now a press is sent three times in three different frames (at once, and
+    about 50 and 250 ms later, from the pump the mod already runs between
+    ticks), and each press carries a number so that the host can tell a late
+    copy from a second press: it rides in the Roll with the code, in steps of
+    0.025 degrees either side of the whole number (a rotator travels at
+    0.0055 a step, as above; the nearest whole number is still the code), 32
+    numbers round. The host acts on the first copy of a number it hears from a guest
+    and drops the others for three seconds - long enough for a copy held up
+    on the way; a guest would need ten presses a second for three seconds,
+    each from the same spot at the same aim, to meet its own number again.
+
+    NO "same action within 40 ms is one press" any more. That rule was how
+    the two copies of the old scheme were told from two presses, and it went
+    by when they ARRIVED: a press whose first two copies were lost arrives
+    late, on top of the next press, and the rule can drop that one (shown in
+    the mod's checks; with the rule still in, 2 of 150 were lost on that
+    link, without it 2 of 600 - the third copy's delay was changed at the
+    same time, so the run does not tell the two apart). A number is what
+    tells presses apart now.
+
+    A LATE COPY IS AN OLD PRESS. When the first two copies are lost the third
+    is heard a quarter of a second on, perhaps after a newer press. For a
+    click that is still the click - it is replayed, late. But some actions
+    are the newest value of something, not an event: the mouse wheel's count,
+    a drag's camera, "I sit at this machine" / "I got up", the turn of a
+    piece of furniture, a skin or a sign chosen. An older one of those heard
+    after a newer one would put the host back (the wheel: the host's count
+    steps back, and the next one turns the stack again). Numbers are per
+    guest, so the host knows a press that is behind the newest it has acted
+    on; for the codes named with Chan.newestOnly it drops those.
+
+    A SAMPLE SENT `once` TAKES NO NUMBER OF ITS OWN: it travels under the
+    number of the press before it. A drag's camera goes thirty times a
+    second; numbered, sixteen of them - half a second - would be half the
+    round, and after a gap on the line that long the next samples AND the
+    let-go would read as "behind" and be dropped: the host's cursor would
+    never hear the button come up. Under the last press's number they are
+    never behind it, the let-go (numbered, three copies) is always ahead of
+    them, and a sample heard after the let-go is behind and dropped.
+    Such an action is named with Chan.stream: it has no copies, so the host
+    does not look for copies of it either - MEASURED, with the copy check on,
+    samples from a camera that had not moved were dropped as "copies" (6
+    acted on in a drag where 80 were sent), and the game's cursor hears the
+    button held on every frame it is held, moving or not.
+]]
+local ACTION_SEQ_STEP = 0.025
+local ACTION_SEQ_MOD  = 32
+local ACTION_SEQ_MID  = 16               -- the number that rides as no fraction at all
+local ACTION_SEQ_TOL  = 0.008
+local ACTION_AGAIN    = { 0.05, 0.2 }    -- s: the second copy after the first, the third after the second
+local ACTION_SEEN_FOR = 3.0              -- s a number counts as heard
+local RESENDS_MAX     = 64
+local actionSeq       = 0
+local resends         = {}               -- guest: presses with copies still to send (numbers only)
+local seenAction, seenCount = {}, 0      -- host: guest#code#number#aim -> when first heard
+local newestOnly      = {}               -- code -> true: an older press of it, heard late, is dropped
+local newestSeq       = {}               -- host: guest -> { seq, at, held, deadline }: the newest press acted on
+
+--[[
+    IN THE ORDER THEY WERE PRESSED. 1.9.5 as first written acted on each
+    press as it arrived. When the first two copies of a press are lost, the
+    third arrives about a quarter of a second late (the copies leave at once,
+    +50 ms and +250 ms) - and if the guest clicked again in between, the host
+    did the second click first: a put-away before the pick-up it followed, a
+    drawer shut before the bill it was waiting for. (Worked out from the
+    timings, not seen in the game: about one click in a hundred arrives that
+    late at 10% loss.)
+
+    The numbers say what came first, so the host now holds a press back while
+    the one before it is missing: a press numbered two or more ahead of the
+    last one acted on waits - at most HOLD_FOR, counted from the first press
+    held, never pushed back by the ones after it (a drag's thirty samples a
+    second would put it off for ever) - for the missing one, and then they go
+    in order. A drag's sample waits too while the press it follows (its
+    number) has not been acted on: the cursor must hear the button go down
+    before it hears it held. When HOLD_FOR runs out, what was held goes in
+    order and the missing press counts as lost; if it turns up after that it
+    is behind presses already acted on, and is dropped (`late`) - replaying
+    it then would be exactly the wrong order this is here to prevent. The
+    guest's own game did that click; carrysync.lua puts its hands right.
+
+    A gap costs the press after it HOLD_FOR, so nothing on the guest may use
+    up a number without sending it (sendAction gives a number back when its
+    first copy cannot be sent). The order is kept across a quiet spell (the
+    numbers carry on); only "behind" stops counting after ACTION_SEEN_FOR, so
+    a guest whose numbers started again (a hot reload) is not dropped as old.
+]]
+local HOLD_FOR        = 0.4              -- s: the third copy leaves ~0.28 s after the first, plus the line's jitter
+local HOLD_MAX        = 32               -- presses held for one guest at most: past that they all go
+
+--- Host and guest, at load: this action is the newest value of something
+--- (see above), not an event.
+function Chan.newestOnly(...)
+    for _, code in ipairs({ ... }) do newestOnly[code] = true end
+end
+
+--- Host and guest, at load: this action is a stream of samples (a drag's
+--- camera): each sent once under the last press's number, every one that is
+--- not behind acted on.
+local streams = {}
+function Chan.stream(...)
+    for _, code in ipairs({ ... }) do streams[code], newestOnly[code] = true, true end
+end
+
+--- Host: a press (or a stream's sample) goes to pump().
+local function accept(e)
+    stats.received = stats.received + 1
+    if #actionInbox < INBOX_MAX then actionInbox[#actionInbox + 1] = e end
+end
+
+--- How far ahead of the last press acted on: 0 the same number, 1 the next,
+--- MOD/2 or more behind.
+local function ahead(st, e) return (e.seq - st.seq) % ACTION_SEQ_MOD end
+
+--- Host: whatever held press (or sample) is next in order goes, until none is.
+local function drain(st, now)
+    while #st.held > 0 do
+        local pick = nil
+        for i, h in ipairs(st.held) do
+            local d = ahead(st, h)
+            if (streams[h.code] and d == 0) or (not streams[h.code] and d == 1) then pick = i break end
+        end
+        if not pick then break end
+        local h = table.remove(st.held, pick)
+        if not streams[h.code] then st.seq = h.seq end
+        st.at = now
+        accept(h)
+    end
+    if #st.held == 0 then st.deadline = nil end
+end
+
+--- Host: the missing press is not coming (HOLD_FOR is up, or too many are
+--- waiting). What was held goes in the order of its numbers - a press before
+--- the samples that carry its number - and the missing one counts as lost.
+local function giveUp(st, now)
+    local list = st.held
+    st.held, st.deadline = {}, nil
+    for i, h in ipairs(list) do
+        h.rank = ahead(st, h) * 2 + (streams[h.code] and 1 or 0)
+        h.arrived = h.arrived or i
+    end
+    table.sort(list, function(a, b)
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        return a.arrived < b.arrived
+    end)
+    for _, h in ipairs(list) do
+        if not streams[h.code] or ahead(st, h) ~= 0 then st.seq = h.seq end
+        st.at = now
+        h.rank, h.arrived = nil, nil
+        accept(h)
+    end
+    stats.gaveUp = (stats.gaveUp or 0) + 1
+end
+
+--- Host: one press of a guest's, first copy, in the order it was pressed.
+local function orderAction(name, e, now)
+    local st = newestSeq[name]
+    if not st then
+        newestSeq[name] = { seq = e.seq, at = now, held = {} }
+        accept(e)
+        return
+    end
+    -- The clock went back (only ever seen in the mod's checks): nothing held
+    -- may wait on a deadline that has moved into the future.
+    if now < st.at then
+        if #st.held > 0 then giveUp(st, now) end
+        st.at = now
+    end
+    local d = ahead(st, e)
+    if d >= ACTION_SEQ_MOD / 2 then
+        if (now - st.at) >= ACTION_SEEN_FOR then
+            -- Nothing acted on for a while: not an old press but numbers that
+            -- started again (a hot reload on the guest). A fresh start.
+            if #st.held > 0 then giveUp(st, now) end
+            st.seq, st.at = e.seq, now
+            accept(e)
+        elseif newestOnly[e.code] then
+            stats.stale = (stats.stale or 0) + 1
+        else
+            stats.late = (stats.late or 0) + 1
+            Log.debug("rpc channel: a guest's press heard after newer ones were acted on - dropped (code %d)", e.code)
+        end
+        return
+    end
+    if d == 0 or (d == 1 and not streams[e.code]) then
+        if not streams[e.code] then st.seq = e.seq end
+        st.at = now
+        accept(e)
+        drain(st, now)
+        return
+    end
+    -- One or more presses before this one have not arrived: it waits.
+    e.arrived = (st.arrivals or 0) + 1
+    st.arrivals = e.arrived
+    st.held[#st.held + 1] = e
+    st.deadline = st.deadline or (now + HOLD_FOR)
+    stats.held = (stats.held or 0) + 1
+    if #st.held > HOLD_MAX then giveUp(st, now) end
+end
+
+--- Host, from pump(): held presses whose wait is over.
+local function releaseDue(now)
+    for _, st in pairs(newestSeq) do
+        if st.deadline and (now >= st.deadline or st.deadline - now > HOLD_FOR * 2) then giveUp(st, now) end
+    end
+end
+
+--- Host: is any press held back?
+local function anyHeld()
+    for _, st in pairs(newestSeq) do if st.deadline then return true end end
+    return false
+end
 
 --- Guest side: tell the host where we are looking.
 --- Returns the number of sends that were accepted.
@@ -378,25 +596,46 @@ function Chan.installUpstreamReceiver()
                     local roll = UE.field(rot, "Roll")
                     if type(roll) ~= "number" then return end
 
-                    -- A guest action (guestinput.lua): Roll = ACTION_BASE + code.
-                    local code = math.floor(roll - ACTION_BASE + 0.5)
-                    if code >= 1 and code <= ACTION_MAX
-                       and math.abs(roll - (ACTION_BASE + code)) <= MARK_TOLERANCE then
+                    -- A guest action (guestinput.lua): Roll = ACTION_BASE + code,
+                    -- and the press's number in the fraction.
+                    local off = roll - ACTION_BASE
+                    local code = math.floor(off + 0.5)
+                    local seq = math.floor((off - code) / ACTION_SEQ_STEP + 0.5) + ACTION_SEQ_MID
+                    if code >= 1 and code <= ACTION_MAX and seq >= 0 and seq < ACTION_SEQ_MOD
+                       and math.abs(off - code - (seq - ACTION_SEQ_MID) * ACTION_SEQ_STEP) <= ACTION_SEQ_TOL then
                         if not actionHandler then return end
                         local pc = unwrap(ctx)
-                        -- Sent twice, unreliable: one press, per guest, per action.
-                        local key = (UE.valid(pc) and pc:GetFullName() or "?") .. "#" .. code
-                        local now = os.clock()
-                        if (now - (lastAction[key] or -1)) < ACTION_COLLAPSE then return end
-                        lastAction[key] = now
-                        stats.received = stats.received + 1
+                        local name = UE.valid(pc) and pc:GetFullName() or "?"
                         -- Copied out of the hook's parameters: those are only
                         -- valid while the RPC is being processed.
                         local l, r = UE.vec(loc), UE.rot(rot)
-                        if l and r and #actionInbox < INBOX_MAX then
-                            actionInbox[#actionInbox + 1] = { pc = pc, code = code, loc = l, rot = r,
-                                                              pcName = UE.valid(pc) and pc:GetFullName() or nil }
+                        if not (l and r) then return end
+                        local now = os.clock()
+                        -- A later copy of a press already heard? (Every copy of
+                        -- a press is the same bytes: the same number, the same aim.)
+                        local id = ("%s#%d#%d#%.2f#%.2f#%.1f#%.1f#%.1f"):format(name, code, seq,
+                            tonumber(r.Pitch) or 0, tonumber(r.Yaw) or 0, l.X, l.Y, l.Z)
+                        local heard = not streams[code] and seenAction[id] or nil
+                        if heard and (now - heard) < ACTION_SEEN_FOR then
+                            stats.copies = (stats.copies or 0) + 1
+                            return
                         end
+                        if not heard and not streams[code] then
+                            if seenCount >= 256 then
+                                seenCount = 0
+                                for k, t in pairs(seenAction) do
+                                    if (now - t) >= ACTION_SEEN_FOR then seenAction[k] = nil else seenCount = seenCount + 1 end
+                                end
+                            end
+                            seenCount = seenCount + 1
+                        end
+                        if not streams[code] then seenAction[id] = now end
+                        -- In the order pressed (see "IN THE ORDER THEY WERE
+                        -- PRESSED"): acted on, held back, or dropped as old.
+                        -- Names and numbers only: the controller is found
+                        -- again by name when the press is acted on.
+                        orderAction(name, { code = code, seq = seq, loc = l, rot = r,
+                                            pcName = name ~= "?" and name or nil }, now)
                         return
                     end
 
@@ -430,36 +669,86 @@ end
 
 function Chan.onUpstream(fn) upstreamHandler = fn end
 
---- Guest side: one action (guestinput.lua) and the camera it was aimed from.
---- Returns the number of sends accepted.
-function Chan.sendAction(code, loc, rot)
-    local pc = UE.GetPlayerController()
-    if not UE.alive(pc) or not (loc and rot) then return 0 end
-    if code < 1 or code > ACTION_MAX then return 0 end
-    local sent = 0
+--- One copy of a press, from its numbers: fresh tables each time.
+local function sendCopy(pc, p)
     -- Through UE.rotArg: a rotator built as { Pitch = .. } reaches the engine
     -- with pitch 0 on this build (ue.lua), and every action arrived on the
     -- host looking level until it did.
-    local wire = UE.rotArg({ Pitch = rot.Pitch, Yaw = rot.Yaw, Roll = ACTION_BASE + code })
-    for _ = 1, ACTION_REPEATS do
-        local ok = pcall(function()
-            pc:ServerSetSpectatorLocation({ X = loc.X, Y = loc.Y, Z = loc.Z }, wire)
-        end)
-        if ok then sent = sent + 1 end
-    end
-    if sent > 0 then stats.sent = stats.sent + sent else stats.failed = stats.failed + 1 end
-    return sent
+    return (pcall(function()
+        pc:ServerSetSpectatorLocation({ X = p.x, Y = p.y, Z = p.z },
+                                      UE.rotArg({ Pitch = p.pitch, Yaw = p.yaw, Roll = p.roll }))
+    end))
 end
 
---- Host side: function(pc, code, loc, rot) for each guest action.
+--- Guest side: one action (guestinput.lua) and the camera it was aimed from.
+--- The first copy goes now, the others from pump() in later frames. Returns
+--- the number of sends accepted now (1, or 0). `once`: no other copies - for
+--- a value sent again and again anyway (a drag's camera, thirty a second:
+--- the next one is on its way before a second copy of this one would be).
+function Chan.sendAction(code, loc, rot, once)
+    local pc = UE.GetPlayerController()
+    if not UE.alive(pc) or not (loc and rot) then return 0 end
+    if code < 1 or code > ACTION_MAX then return 0 end
+    once = once or streams[code] == true
+    if not once then actionSeq = (actionSeq + 1) % ACTION_SEQ_MOD end
+    local p = { x = loc.X, y = loc.Y, z = loc.Z, pitch = rot.Pitch, yaw = rot.Yaw,
+                roll = ACTION_BASE + code + (actionSeq - ACTION_SEQ_MID) * ACTION_SEQ_STEP }
+    if not sendCopy(pc, p) then
+        -- Its number back: a number never sent is a gap the host would wait
+        -- HOLD_FOR on before the next press (see "IN THE ORDER THEY WERE PRESSED").
+        if not once then actionSeq = (actionSeq - 1) % ACTION_SEQ_MOD end
+        stats.failed = stats.failed + 1
+        return 0
+    end
+    stats.sent = stats.sent + 1
+    if not once and #resends < RESENDS_MAX then
+        p.left, p.next = #ACTION_AGAIN, os.clock() + ACTION_AGAIN[1]
+        resends[#resends + 1] = p
+    end
+    return 1
+end
+
+--- Guest: the copies that are due. One copy of a press a call, so that two
+--- never leave in the same frame.
+local function sendDue()
+    local pc = UE.GetPlayerController()
+    -- No controller (the session ended, the world is changing): nothing to
+    -- send them through, and they would be stale by the time there is.
+    if not UE.alive(pc) then resends = {} return end
+    local now, keep = os.clock(), {}
+    for _, p in ipairs(resends) do
+        if now >= p.next then
+            if sendCopy(pc, p) then stats.sent = stats.sent + 1 end
+            p.left = p.left - 1
+            p.next = now + (ACTION_AGAIN[#ACTION_AGAIN - p.left + 1] or ACTION_AGAIN[#ACTION_AGAIN])
+        end
+        if p.left > 0 then keep[#keep + 1] = p end
+    end
+    resends = keep
+end
+
+--- Guest: the number the last press was sent under (carrysync.lua waits for
+--- the host's answer to it).
+function Chan.lastActionSeq() return actionSeq end
+
+--- Host side: function(pc, code, loc, rot, seq) for each guest action.
 function Chan.onAction(fn) actionHandler = fn end
 
 --- Is anything queued for pump()? (main.lua's fast loop: nothing to do, no work.)
-function Chan.hasWork() return #inbox > 0 or #actionInbox > 0 end
+--- (A press held back for the one before it counts: its wait ends between ticks.)
+function Chan.hasWork() return #inbox > 0 or #actionInbox > 0 or #resends > 0 or anyHeld() end
+
+--- Tests: the copies of presses still to send; forget what was heard; what
+--- the host holds back for a guest (by controller name).
+function Chan._resends() return resends end
+function Chan._forgetActions() seenAction, seenCount, resends, newestSeq = {}, 0, {}, {} end
+function Chan._held(name) local st = newestSeq[name] return st and st.held or {} end
 
 --- Deliver everything the hooks queued. Game thread, from the mod's tick -
 --- never from inside a hook (see the note above dispatch()).
 function Chan.pump()
+    if #resends > 0 then sendDue() end
+    releaseDue(os.clock())
     if #inbox > 0 then
         local batch = inbox
         inbox = {}
@@ -477,7 +766,7 @@ function Chan.pump()
                     if UE.alive(c) and c:GetFullName() == a.pcName then pc = c break end
                 end
             end
-            if pc and actionHandler then actionHandler(pc, a.code, a.loc, a.rot) end
+            if pc and actionHandler then actionHandler(pc, a.code, a.loc, a.rot, a.seq) end
         end
     end
 end
@@ -491,7 +780,8 @@ end
 
 function Chan.stats()
     return { sent = stats.sent, failed = stats.failed, received = stats.received,
-             listening = hooked }
+             copies = stats.copies or 0, stale = stats.stale or 0, held = stats.held or 0,
+             late = stats.late or 0, gaveUp = stats.gaveUp or 0, listening = hooked }
 end
 
 --- Is there anybody to send to? The gate sync.lua needs, and deliberately not

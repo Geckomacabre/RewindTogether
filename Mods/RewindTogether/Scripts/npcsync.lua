@@ -129,6 +129,7 @@ local cfg = nil
 --------------------------------------------------------------------------
 
 local function idOf(actor)
+    if not UE.valid(actor) then return nil end   -- a null object's name is a crash, not an error (carrysync.lua)
     local ok, n = pcall(function() return actor:GetFName():ToString() end)
     return ok and n or nil
 end
@@ -441,6 +442,30 @@ local function flushSpeech(now)
     for _, line in ipairs(lines) do Chan.broadcast("npct", line) end
 end
 
+--[[
+    THE HAND THAT HOLDS THE CASH OUT, WHERE THE GUEST SEES IT. REPORTED (live,
+    3 Dec 2026): "i cant grab cash". MEASURED, both games recorded: the cash a
+    paying customer holds out rose with the hand on the guest (z 72 -> 111 cm)
+    and stayed where it was on the host (z 72-77) - 65 cm apart at 00:33:29.
+    Every NPC mesh is set to AlwaysTickPose (VisibilityBasedAnimTickOption 1,
+    probed on both games): its pose ticks off screen but its bones are not
+    refreshed, so a socket - the hand, and the cash attached to it - stays put
+    on the host until the HOST's own camera looks. A guest at the till aims at
+    the cash its own game shows; its click is replayed on the host from that
+    view and met nothing there. The paying customer's bones are refreshed off
+    screen too (AlwaysTickPoseAndRefreshBones, 0) for as long as it holds
+    money out - the customer leaves the store soon after, mesh and all.
+]]
+local REFRESH_BONES = 0      -- EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones
+local posedCount = 0
+local function posedOffScreen(npc)
+    local mesh = UE.TryGet(npc, "Mesh")
+    if not UE.valid(mesh) then return end
+    if UE.TryGet(mesh, "VisibilityBasedAnimTickOption") == REFRESH_BONES then return end
+    if UE.TrySet(mesh, "VisibilityBasedAnimTickOption", REFRESH_BONES) then posedCount = posedCount + 1 end
+end
+function Npc._posedCount() return posedCount end
+
 function Npc.tickHost(now)
     if not UE.IsServer() or not Chan.isReady() then return end
     if cfg and cfg.SyncNpcs == false then return end
@@ -463,7 +488,10 @@ function Npc.tickHost(now)
                     -- its class does not replicate. REPORTED: on a guest the
                     -- customer held out an empty hand (the basket, see below).
                     local stash = UE.TryGet(npc, "Money Stash")
-                    if UE.alive(stash) then Safety.guard(STASH_OP, Replication.patchActor, stash) end
+                    if UE.alive(stash) then
+                        Safety.guard(STASH_OP, Replication.patchActor, stash)
+                        posedOffScreen(npc)
+                    end
                     if UE.trace then UE.trace("npc bubble", id) end
                     local bubble, icon = readBubble(npc)
                     entries[#entries + 1] = table.concat({
@@ -934,12 +962,149 @@ local function sweepStrays(now)
     end
 end
 
+--[[
+    WHAT A CUSTOMER WAS HANDED GOES IN THEIR BASKET HERE TOO. REPORTED (live,
+    3 Dec 2026): "handing things to customers is bugged still". MEASURED, both
+    games recorded, 2 of 2 hand-overs: the host's request zone took the
+    guest's tape into the customer's hand (both games showed it there), and a
+    second later the host's customer put it in its basket - attached to the
+    Shelve_Container of its Basket_C. That basket is a child actor that does
+    not replicate (bReplicates false; each game makes its own, under its own
+    name), so the attachment that reaches a guest names a basket it cannot
+    find: the guest's engine let go of the tape, and it hung in the air where
+    the hand had been while the customer walked off with an empty basket.
+
+    So a guest watches the things in its customers' right hands
+    (hand_rSocket, the customers' mesh children: a few customers, four times
+    a second), and one that comes loose there - no parent at all, still
+    shown - is put in that customer's own basket, as the host has it (snapped
+    to the container, relative 0,0,0). Once it comes out of that basket
+    again - the customer laying it on the counter at the till - it is the
+    host's and is let go; so is one the host puts somewhere this game can
+    find (the counter, a shelf, a hand).
+    Nothing of the engine's is kept between passes: paths only.
+]]
+local HAND_SOCKET   = "hand_rSocket"
+local BASKET_EVERY  = 0.25
+local BASKET_OP     = "a customer's basket on a guest"
+local BASKET_FLAG   = "can be Interact with"     -- PickupActor_C's own: a thing a player can carry
+local handed = {}            -- thing path -> { npc = path, basketed = bool }
+local nextBasket = 0
+local BASKET_QUICK  = 0.03     -- s: a thing still in a customer's hand
+local nextQuick = 0
+local basketStats = { watched = 0, basketed = 0, again = 0 }
+Npc._basketOn = true         -- tests and the dev bridge can turn it off
+
+local function socketOf(comp)
+    local s = nil
+    pcall(function() s = comp.AttachSocketName:ToString() end)
+    return s
+end
+
+--- The things in this NPC's right hand (path -> true).
+local function inHand(npc)
+    local mesh = UE.TryGet(npc, "Mesh")
+    local kids = UE.valid(mesh) and UE.TryGet(mesh, "AttachChildren") or nil
+    local out = nil
+    if not kids then return nil end
+    pcall(function()
+        for i = 1, #kids do
+            local c = kids[i]
+            if UE.valid(c) and socketOf(c) == HAND_SOCKET then
+                local owner = nil
+                pcall(function() owner = c:GetOwner() end)
+                if UE.alive(owner) and not UE.sameObject(owner, npc) and UE.TryGet(owner, BASKET_FLAG) ~= nil then
+                    local p = UE.pathOf(owner)
+                    if p then out = out or {}; out[p] = true end
+                end
+            end
+        end
+    end)
+    return out
+end
+
+--- This NPC's own basket container, or nil.
+local function basketOfNpc(npc)
+    local comp = UE.TryGet(npc, "basket")
+    local b = UE.valid(comp) and UE.TryGet(comp, "ChildActor") or nil
+    local sc = UE.alive(b) and UE.TryGet(b, "Shelve_Container") or nil
+    return UE.valid(sc) and sc or nil
+end
+
+--- `quick`: only the things still in a hand (every few frames - it comes
+--- loose a second after the hand-over, and should not hang there for a
+--- quarter of a second); otherwise the customers' hands are looked through
+--- as well, and the things already in a basket.
+local function basketPass(quick)
+    for _, npc in ipairs(quick and {} or UE.findAll(CLASSES.C) or {}) do
+        if UE.alive(npc) and not strayed(npc) then
+            local npcPath = UE.pathOf(npc)
+            for p in pairs(inHand(npc) or {}) do
+                if not handed[p] then basketStats.watched = basketStats.watched + 1 end
+                handed[p] = { npc = npcPath, basketed = false }
+            end
+        end
+    end
+    for p, h in pairs(handed) do
+      if not (quick and h.basketed) then
+        local thing = UE.findObject(p)
+        local npc = h.npc and UE.findObject(h.npc) or nil
+        if not (UE.alive(thing) and UE.alive(npc)) then
+            handed[p] = nil
+        else
+            local root = UE.TryGet(thing, "RootComponent")
+            local parent = UE.valid(root) and UE.TryGet(root, "AttachParent") or nil
+            local sc = basketOfNpc(npc)
+            if UE.valid(parent) then
+                -- Still in the hand, in the basket we put it in: watched on.
+                -- Anywhere else: the host's, and this game found it.
+                local inBasket = sc and UE.sameObject(parent, sc)
+                local stillHeld = socketOf(root) == HAND_SOCKET
+                if not (inBasket or stillHeld) then handed[p] = nil end
+            elseif UE.TryGet(thing, "bHidden") == true then
+                handed[p] = nil
+            elseif h.basketed then
+                -- Loose again after it was put in the basket here: the host's
+                -- customer has taken it out (onto the counter, at the till).
+                -- MEASURED (3 Dec 2026, 01:10): putting it back kept every
+                -- item in the basket on the guest while the host's customer
+                -- laid them on the counter. It is the host's now: let go.
+                basketStats.released = (basketStats.released or 0) + 1
+                handed[p] = nil
+            elseif sc then
+                -- Place and turn snapped to the container, size kept (bodies.lua).
+                local ok = Safety.guard(BASKET_OP, function()
+                    thing:K2_AttachToComponent(sc, FName("None"), 2, 2, 1, true)
+                end)
+                if ok then
+                    basketStats.basketed = basketStats.basketed + 1
+                    if basketStats.basketed == 1 then
+                        Log.info("NPCs: what a customer was handed is in their basket here too (the host's basket is not this game's)")
+                    end
+                    h.basketed = true
+                end
+            end
+        end
+      end
+    end
+end
+
 --- Guest, every tick: the strays, and each bubble that is up turned toward
 --- this player - the host's NPC does that in its own tick (Set Bubble
 --- Rotation to LookAt Player), which a guest's copy does not run.
 function Npc.tickGuest(now)
     if UE.IsServer() or (cfg and cfg.SyncNpcs == false) then return end
     sweepStrays(now)
+    -- The look is a pcall, not a guard (that writes its record twice a call):
+    -- only putting a thing in a basket is guarded, which is rare.
+    if Npc._basketOn and now >= nextBasket then
+        nextBasket = now + BASKET_EVERY
+        local ok, err = pcall(basketPass)
+        if not ok then Log.debug("a customer's basket on a guest: %s", tostring(err)) end
+    elseif Npc._basketOn and now >= nextQuick and next(handed) ~= nil then
+        nextQuick = now + BASKET_QUICK
+        pcall(basketPass, true)
+    end
     if next(bubbleUp) == nil then return end
     local pawn = UE.GetPawn()
     local okP, me = pcall(function() return UE.vec(pawn:K2_GetActorLocation()) end)
@@ -967,6 +1132,8 @@ function Npc.reset()
     missing = {}
     lookSentAt, lastState, reported = {}, 0, false
     lastSweep, strayReport = -1e9, { director = false, removed = 0 }
+    handed, nextBasket, nextQuick = {}, 0, 0
+    basketStats = { watched = 0, basketed = 0, again = 0 }
 end
 
 function Npc.stats()
@@ -974,8 +1141,11 @@ function Npc.stats()
     for _ in pairs(hostNpcs) do h = h + 1 end
     for _ in pairs(match) do m = m + 1 end
     for _ in pairs(looks) do l = l + 1 end
-    return { host = h, matched = m, looks = l, strays = strayReport.removed, said = saidCount }
+    return { host = h, matched = m, looks = l, strays = strayReport.removed, said = saidCount,
+             handWatched = basketStats.watched, basketed = basketStats.basketed, basketReleased = basketStats.released or 0 }
 end
+Npc._basketPass = basketPass
+function Npc._handed() return handed end
 
 function Npc.init(config)
     cfg = config

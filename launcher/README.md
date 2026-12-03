@@ -334,7 +334,10 @@ asset resolved and the button URL attached.
   file is treated as "try again". The status counts as stale when
   `now - updated > 6 s`, and also when the game process is not running.
 * `WIN64\RewindTogether.launcher.txt` holds the launcher's full exe path, written on every start
-  (only when it changed).
+  (only when it changed). The mod opens and starts it through Lua's `io.open`/`os.execute`, which
+  use the ANSI code page, so a path with letters outside ASCII (a user folder named "José") is
+  written as its 8.3 short name when Windows has one. An ASCII path is written unchanged.
+  *Not yet checked in the game.*
 * The ports come from the contract: the host game uses 27015 and the guest tunnel uses
   127.0.0.1:27016. Both are in settings.
 * Rich presence while hosting is `rt_host = "1"`, `connect = "+rt_join <SteamID64>"`, and
@@ -429,7 +432,7 @@ and no tunnel, and is meant for LAN or VPN.
 
 ---
 
-## Tests (`RewindTogether.Launcher.Tests`, xUnit, 250 tests)
+## Tests (`RewindTogether.Launcher.Tests`, xUnit, 259 tests)
 
 * **VDF / ACF parsing** (fixture text): current and legacy `libraryfolders.vdf`, escapes,
   comments, malformed input; locating the game across fake libraries; custom `installdir`; manual
@@ -451,9 +454,18 @@ and no tunnel, and is meant for LAN or VPN.
 * **Catalog and sha256**: the built-in catalog; object and bare-array forms; bad entries skipped
   with reasons; versions compared numerically; download from `file://` with a matching hash,
   rejection of a wrong hash or a short file (nothing left behind), and https only.
+* **Network failures**: a server that accepts the connection and never answers is a plain
+  download error after 60 s (it used to wait forever, and HttpClient's own timeouts came out as
+  a bare cancellation the UE4SS and update dialogs did not catch); the player's own cancel is
+  still a cancellation; HTTP 429 from a download, and 429 from GitHub's update check (like its
+  403), says it is a rate limit.
 * **launch.json and status.json**:
   * the exact contract strings; raw UTF-8 names; escaping; an atomic write without a BOM that
     waits out a reader holding the file; `launcher.txt`
+  * a write Windows refuses ("access denied") comes out as an IOException, which HOST and JOIN
+    handle (before, JOIN left the session half-started with the Steam helper running)
+  * `launcher.txt` for a launcher in a non-ASCII folder names the same exe, as plain ASCII when
+    the volume has 8.3 names
   * status parsing; staleness at 6 and 7 s; partial or odd files; address validation
 * **Tunnel over a fake Steam** with real loopback UDP sockets:
   * two guests reach a fake listen server as distinct clients, and each gets its own replies
@@ -488,6 +500,8 @@ and no tunnel, and is meant for LAN or VPN.
   * the handshake carries the application id, and `SET_ACTIVITY` carries the process id
   * Discord's errors come back as text; a refused handshake is not a connection
   * without Discord, connecting fails quickly and quietly
+  * another program on Discord's pipe that answers something that is not JSON is not a
+    connection (it used to throw out of the status thread and close the launcher)
   * the service sends only on a change, clears the status for the game's process when the game
     closes, clears it on shutdown, and never connects when there is nothing to show
 * **Host slot (contract §1)**:
@@ -523,6 +537,11 @@ and no tunnel, and is meant for LAN or VPN.
   * a pak the game has open, and UE4SS while its DLL is open, both report "close the game" and
     change nothing
   * no staging folder is left behind
+  * a finished uninstall whose staging cleanup was blocked by an open file is not put back by
+    the next run
+  * an `installed.json` another program holds open stops an install, uninstall or switch before
+    anything changes (it used to read as "nothing installed", and the save afterwards dropped
+    every earlier record)
 
 Checked by hand on the published exe, always against a fake game folder:
 
@@ -628,6 +647,10 @@ above, the launcher was never run against the real game:
 
 ## Before a public release
 
+* Check first with `py dev/package.py --check` (writes and downloads nothing). It refuses a
+  launcher exe that is not stamped with the mod's version or is older than the launcher's source
+  (run `publish.ps1` again), a `RewindNative.dll` older than its `.cpp`, and a `require("x")` in
+  `Scripts` with no `x.lua`.
 * Build the release zip with `py dev/package.py`: `RewindTogetherLauncher.exe` plus
   `Mods\RewindTogether\` (with `mod.json`, `Scripts\`, `native\`) and `Mods\UE4SS\` (the pinned
   zip, fetched once into `dist\cache\` and checked against the sha256 in `Ue4ssSetup.cs`). With

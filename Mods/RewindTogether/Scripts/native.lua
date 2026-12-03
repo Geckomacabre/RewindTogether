@@ -59,6 +59,11 @@ local STANDIN_EXPORTS = { "rt_hook_null", "rt_standin_arm", "rt_standin_disarm",
 -- cache, which only matters across a hot reload.
 local NAMECACHE_EXPORTS = { "rt_namecache", "rt_namecache_purge", "rt_crashes_since", "rt_pid",
                             "rt_pid_alive" }
+-- Newer again (RewindNative 4): a microsecond clock, and "the frame" - the
+-- DLL's own engine-tick callback, for work that has to happen every frame.
+local FRAME_EXPORTS = { "rt_clock_us", "rt_frame_start", "rt_frame_stats", "rt_frame_probe",
+                        "rt_frame_probe_read" }
+local FRAME_OP = "the native per-frame hook (RewindNative.dll)"
 local TARGETS = {
     "/Script/Engine.GameplayStatics:GetPlayerController",
     "/Script/Engine.GameplayStatics:GetPlayerCharacter",
@@ -118,6 +123,9 @@ function Native.load()
                 end
                 state.hasStandIn = all
                 for _, name in ipairs(NAMECACHE_EXPORTS) do
+                    fns[name] = package.loadlib(state.path, name) or nil
+                end
+                for _, name in ipairs(FRAME_EXPORTS) do
                     fns[name] = package.loadlib(state.path, name) or nil
                 end
                 return nil
@@ -364,6 +372,86 @@ function Native.repairNameCache()
     Log.info("native: UE4SS's member-name cache emptied (%d name(s)) - it keeps pointers " ..
              "into Lua strings, which a hot reload frees", dropped)
     return dropped
+end
+
+--------------------------------------------------------------------------
+-- The clock, and the frame
+--------------------------------------------------------------------------
+
+--- Microseconds on the performance counter (an integer), or nil without a
+--- DLL that has it. os.clock() resolves a millisecond on Windows.
+function Native.clockUs()
+    if not (state.loaded and fns.rt_clock_us) then return nil end
+    local ok, t = pcall(fns.rt_clock_us)
+    return ok and math.type(t) == "integer" and t or nil
+end
+
+-- What rt_frame_start's answers mean (RewindNative.cpp, frame_start).
+local FRAME_ANSWER = {
+    [0]  = "this UE4SS build does not hook the engine's tick",
+    [-1] = "UE4SS's tick exports were not found",
+    [-2] = "registering it faulted",
+}
+
+--- Register the DLL's engine-tick callback: once per process, and ONLY from
+--- where the mod's script loads (main.lua start(), beside its own timers) -
+--- never from a tick, a timer or a hook: adding to a list UE4SS is walking
+--- crashed three guests' copies when a test script did it (PROJECT.md).
+--- True when the callback is (already) there.
+function Native.frameStart()
+    if state.frame ~= nil then return state.frame end
+    state.frame = false
+    if not Native.load() then return false end
+    if not fns.rt_frame_start then
+        state.frameWhy = "this RewindNative.dll is older than the mod - reinstall it"
+        return false
+    end
+    local ran, r = Safety.guard(FRAME_OP, function() return fns.rt_frame_start() end)
+    if not ran then
+        state.frameWhy = "switched off after an earlier crash (rt.safety)"
+    elseif r == 1 or r == 2 then
+        state.frame = true
+        Log.info("native: the frame - RewindNative runs once on every engine tick%s",
+                 r == 2 and " (registered before this reload)" or "")
+    else
+        state.frameWhy = FRAME_ANSWER[r] or ("refused (" .. tostring(r) .. ")")
+    end
+    if not state.frame then Log.warn("native: no per-frame work - %s", tostring(state.frameWhy)) end
+    return state.frame
+end
+
+--- { registered, frames, faults, off, sumUs, maxUs, lastUs, deltaUs, inside }
+--- or nil without the DLL.
+function Native.frameStats()
+    if not (state.loaded and fns.rt_frame_stats) then return nil end
+    local ok, reg, frames, faults, off, sum, max, lastUs, delta, inside = pcall(fns.rt_frame_stats)
+    if not ok or type(frames) ~= "number" then return nil end
+    return { registered = reg == 1, frames = frames, faults = faults, off = off == 1, sumUs = sum,
+             maxUs = max, lastUs = lastUs, deltaUs = delta, inside = inside == 1,
+             why = state.frameWhy or (state.frame == nil and "off - Config.NativeFrame = true turns it on" or nil) }
+end
+
+--- Dev: have the frame read one scene component's RelativeLocation on every
+--- tick (read only). `root` a live component, `offset` its property's offset.
+function Native.frameProbe(root, offset)
+    if not (state.loaded and fns.rt_frame_probe) then return false end
+    if not root then
+        pcall(fns.rt_frame_probe)
+        return false
+    end
+    local addr = nil
+    pcall(function() addr = root:GetAddress() end)
+    if math.type(addr) ~= "integer" or math.type(offset) ~= "integer" then return false end
+    local ok, r = pcall(fns.rt_frame_probe, addr, offset)
+    return ok and r == 1
+end
+
+--- Dev: { reads, X, Y, Z } as the frame last read them.
+function Native.frameProbeRead()
+    if not (state.loaded and fns.rt_frame_probe_read) then return nil end
+    local ok, reads, x, y, z = pcall(fns.rt_frame_probe_read)
+    if not ok or type(reads) ~= "number" then return nil end
+    return { reads = reads, X = x / 1000, Y = y / 1000, Z = z / 1000 }
 end
 
 --------------------------------------------------------------------------

@@ -429,6 +429,22 @@ Not done for guests yet: the till's profile/ban screen (host data only), the Tec
   local-only store is put back in the hand within a second; a whole grab-two/put-back run ends with all
   396 tapes in the same place. "Add object to Hand" is identical before and after the update: stacking
   is not new.
+  1.9.5 (17 Nov 2026, from the guest's "1/10" screenshot): the base game stacks (host's own pawn via
+  `Shelve_Container:Interaction({})` on six full slots: 7/10). The guest's game had two tapes on
+  "AttachObject Socket" and an empty "Object Hold"/"Objects Inventory"; UI_InventoryHand shows
+  1 + #Objects Inventory of "Inventory Max Movies Object Hold size" + 1 and updates only on the add/
+  remove dispatchers. carrysync now compares the hand/stack socket and the stack's fan offset
+  (Reorganize Inventory: index i at Y -5.25*i, past 3 at Z -500), rebuilds Object Hold (via the game's
+  "Set Object Hold") and Objects Inventory (Lua `arr[i] = obj` grows a TArray) from the host record,
+  calls UI_InventoryHand "Update Inventory"; forwards "Scroll Intenvory to set next Object Hold" as
+  action 25 (a turn count in Yaw: rpcchan collapses repeats inside 40 ms); and fills the guest's slots
+  from loose tapes lying at them (a stored tape is at the slot's location, 0.00 cm). Tape list costs
+  ~2 ms and all places ~1.7 ms as properties (8 ms via K2_GetActorLocation), so it is sliced.
+  Measured in game (hot-swapped): the broken state fixed itself (7/10, same titles in the same fan),
+  three pick-ups each settled identical. Not yet in game: the wheel, the slot fill, put-back runs.
+  Then every launch hung ~12 s in, on the main menu (render thread 120 s timeout) - also the released
+  1.9.4 with no dev bridge, so not this code. Cause not established (nvlddmkm event 14 at 23:18; saves
+  and settings byte-identical to the backup). Rule it out before blaming the mod next time.
 - **Latency.** The network was handled only in the 10 Hz tick (a scan waited up to three ticks); main.lua
   runs a 33 ms game-thread pump (`Chan.hasWork()`, and `GuestInput.fastHost` during the till's burst).
 - **Till pages.** "Switch Widget Page" takes Membership_Machine_Widget, mapped to switcher indices
@@ -445,9 +461,168 @@ a component read from a property (`c:GetFName()` on "ref Componant Look At") cra
 the reference is empty - UE4SS hands back a wrapper around null. Guard with `UE.valid` and pcall,
 and keep sweeps to a few traces per call (99 in one tick stalled the guest past the net timeout).
 In checkout mode the till's camera owns the view: SetControlRotation does not aim the guest.
+Again on 17 Nov 2026: a probe reading the pawn's "ref Object Look At" and calling `GetOwner` on it
+crashed the guest (access violation at 0x18, the mod idle between ticks). Leave look-at references
+alone in probes. Also: `gw.py shot` (gfxcapture) times out on a minimized window, and the
+host's tape test by aiming at a slot is unreliable (the trace lands on a neighbouring empty slot,
+which reads as "the host puts away"). Call the slot's own `Interaction({})` for a clean reference.
 
 ### Still open
 
+- 17 Nov 2026 (two copies, 150 ms, the user on the guest's mouse for part of it). What was learnt:
+  - **A customer's request (Request-QuestZone_C and its children) is the host's alone and knows one
+    player.** `bReplicates` is false on every kind (guests have no zone). It notes `GetPlayerPawn(0)` at
+    BeginPlay as `ref Player Character` and reads only that pawn's `Object Hold` - so a zone made inside a
+    guest's replayed "Sure!" notes the GUEST (measured), and the host then cannot hand over.
+    `guestinput.lua` lends zones to the guest for each replayed press and gives every zone the host's pawn
+    back after (`_returnZones`, `_zonesToHost`). The zone's "Collision Zone" is a box round the customer
+    (bounds 70 x 70 x 100 cm either way from the customer's actor location, collision 3) - a click aimed at
+    the customer hits the zone on the host. On a guest, with something in hand, the pawn looks at NOTHING
+    there (the customer is not interactable once the request is on: its quest mark is off on a guest), so
+    the guest's own click throws. A waiting customer has `Current Task` 7 on host and guest (npcsync).
+  - **`can be Interact with` = false on a held PickupActor makes its Throw return at once** (@1363; the
+    game's own switch during a glide). `carrysync.lua` turns it off from a ReceiveTick hook while the guest
+    aims at a waiting customer's box, and on again when it aims away or the thing leaves the hand - every
+    thing it turned off is tracked (one was left off when only the last was). Cost measured on a guest:
+    23 us a frame while armed (something of the host's in hand AND a waiting customer within 5 m), a flag
+    test otherwise; UE4SS's own cost of calling a ReceiveTick hook for every pawn, and what the two
+    vector-returning calls a frame leak while armed, are NOT measured.
+  - **`GetFName()` on an object property that is empty kills the game** ("reading address 0x18"; a native
+    fault, no pcall catches it). `UE.TryGet` of an empty object property is a wrapper, not nil. Check
+    `UE.valid` first - six `nameOf` helpers did not.
+  - **A tape's state (reserved 7, for sale 8) is its `Error`, which does not replicate.** A hook on the
+    Toggle only covers stickers put on while the guest is there; `mirror.lua` also sends the places of the
+    host's reserved / for-sale tapes after a join (4 s, 15 s) and every 45 s (4 ms on the host).
+  - **`mirror.lua`: never send a line per tape for something the game does to every tape.** The game
+    calls `Toggle Reserved Sticker(false)` / `Toggle Selling Sticker(false)` for every ordinary tape whenever
+    its state is set (rental, return, load). Sent as they came (17 Nov), a guest got 73 lines in 75 s, in
+    bursts of 6-11, 11 ms each (`nearest()` over 415 tapes): 60-120 ms freezes - reported as "the return
+    desk is laggy". `stickerEvent` now sends only a change of a sticker the host knows is there (by tape
+    address, fed by the Toggles and by `stickerLines`): 1 line in 162 s. Any new LIST entry for `P.cart`
+    needs the same care: one line costs a guest 11 ms.
+  - **Drags at a machine run at the fast pump's pace.** `machines.lua` sends the camera every 0.03 s while
+    the button is down (`Machines.fastGuest`, each sample once: `Chan.sendAction(..., true)`), and while a
+    drag is being replayed `Mirror.poke()` has `Mirror.fast` look at the watched parts every pass
+    (measured 25 samples/s and 24 looks/s; were 10 and 5). `Mirror.tickHost` must not push `partsNext` a
+    fifth of a second on while that is going (it did: 8 looks/s).
+  - **Working the return desk by script** (host side, dev only): `DropBox_C` `DEV - Spawn Film and add to
+    Inventory` puts a returned film in a tray; the desk scanner's `Force Error` = 2 makes the next scan a
+    "needs rewinding" (0 to clear). Steps for a seated guest (camera 1883,-1204,140): click the tray tape,
+    click the scanner; when rewinding: press on the rewinder's cursor (1925,-1160,113), hold and look
+    down ~15 degrees, let go, click the rewinder (tape back in its case), click the scanner (to the hand).
+    The cursor actor and the trays' / scanner's own records exist on the host only: a guest gets no drag
+    arrow and no highlight there. A "HIGH LATENCY" notice shows on the HUD of a guest joined through
+    `netsim.py` (150 ms) and not on one joined straight to 27015 (seen, 18 Nov); the words are not in the
+    mod's scripts. **The user play-tests the guest window through whatever link the rig was started with**
+    - say which, and prefer a direct join for a "how does it feel" test.
+  - **A machine's drag cursor is handed to a guest only if that machine is the nearest machine to it, and
+    handed back when the guest gets up** (`machines.lua` `nearestMachineIs`, `giveBack`). Before, anything
+    within 4 m of the guest's machine was taken - the popcorn machine's cursor (83 cm from it, 3.3 m from
+    the return desk) went to a guest at the return desk and never came back.
+  - **At a machine the host works, a guest's own click with something in hand can only THROW it** (its
+    own trays, scanner and rewinder hold nothing). Measured at the return desk: loose 0.2 s after the
+    click, put back by `carrysync` 1.4 s after. `carrysync.lua` now holds back whatever the guest holds
+    for as long as `Machines.seatedGuest()` (the same "can be Interact with" switch as for a waiting
+    customer, armed with empty hands too: a scanned tape arrives between two looks). A scripted pass that
+    only reads the END of each step does not see this - read the guest's hand within 0.3 s of a click.
+  - **A prop the host animates moves in steps on a guest.** `Config.PropNetUpdateFrequency` is 10 and a
+    guest's copy takes each update as it comes: a tape gliding tray -> scanner showed 6 steps/s (a
+    per-frame sampler on the guest: 7 places in 1.1 s at 59 fps). `machines.lua` raises the tapes in the
+    drop box's trays and on the desk scanner to 60 while a guest sits at the return desk: 15 steps/s
+    measured (the server does not send faster). Smooth would need the guest to interpolate, or to run
+    the same glide itself. (A freshly spawned tape reads 100 until the replication sweep sets it to 10.)
+    The sampler: a `RegisterHook` on `Player_Character_C:ReceiveTick` from the dev bridge is fine
+    (hooks are; timers are what crash), reading one actor by path each frame.
+  - **`Chan.stream(code)`** (drag, 16): samples sent once, under the last press's number (30 a second
+    would run through half the 32 numbers in half a second and a let-go after a gap would read as old),
+    never checked for copies (a still camera's samples are identical and all count), dropped only when
+    behind the newest press. `stale` stayed 0 over scripted drags.
+  - **The guest's pass over a sticker list costs 7-9 ms** (it reads where 400 tapes stand): for a list
+    that is new, or at most three times for one with a tape not there yet.
+  - **A guest's action: numbered, three copies in three frames** (`rpcchan.lua`). The two copies of the
+    old scheme left in the same tick - one packet - and died together: MEASURED 18 Nov (10% loss each
+    way, 150 scripted clicks 150 ms apart) 21 never reached the host. Now Roll = 100 + code + (n - 16) x
+    0.025 (n = 0..31, the nearest whole number is still the code; a rotator travels at 0.0055 a step), one
+    copy at once and two from `Chan.pump()` in later frames (about +50 and +250 ms; `Chan.hasWork()` keeps
+    the 33 ms pump running). The host acts on the first copy of guest#code#n#aim and drops the rest for 3 s.
+    The 40 ms "same action is one press" rule is GONE: with it, a late third copy landing on the next
+    press swallowed that press (2 of 150). After: 2 of 600 lost, each arrival replayed once (`copies` in
+    `Chan.stats()` counts the dropped ones). A late copy is an OLD press: for the codes named with
+    `Chan.newestOnly` (wheel 25, sit / release / drag 14-16, furniture turn 10, skin 8, sign 19) one that is
+    behind the newest press already acted on for that guest is dropped (`stale`); a plain click is still
+    replayed, after any newer one. Not done: holding a click back until the one before it has arrived.
+    **Done since (2 Dec 2026, in the mod's checks only): presses are acted on in their number order.**
+    `orderAction` (rpcchan.lua "IN THE ORDER THEY WERE PRESSED"): a press 2+ numbers ahead of the last one
+    acted on for that guest is held (a stream sample too while its press, i.e. its number, has not been
+    acted on), at most `HOLD_FOR` 0.4 s from the first held - never extended by later arrivals - then all
+    held go in number order (`giveUp`) and a press turning up after that is dropped (`late` in
+    `Chan.stats()`), newestOnly or not: replaying it would be the wrong order. The order survives a quiet
+    spell; "behind" only counts within `ACTION_SEEN_FOR` (a guest's hot reload restarts its numbers).
+    `Chan.hasWork()` counts held presses so the 33 ms pump releases them; `sendAction` gives its number
+    back when the first copy cannot be sent (a gap would cost the next press 0.4 s). **Smoke harness:**
+    one Lua plays both games, so the guest half's numbered sends in earlier sections never reached the
+    host's hook - a host-side section that feeds `upHook` directly after such sends starts with
+    `Chan._forgetActions()` ("a guest the host has heard nothing from yet"), and two identical raw sends
+    (same code, number and aim) inside 3 s are one press with copies.
+    Seen in the game by script: 16 take / put clicks agreeing on both games; the wheel (the pawn's own
+    scroll function called on the guest, 1 turn then 3 quick) with hand and stack the same on both.
+  - **NEVER register a timer (`LoopInGameThreadWithDelay`) from a dev-bridge snippet or from inside any
+    tick / timer callback.** UE4SS 3.x crashes: EXCEPTION_ACCESS_VIOLATION reading 0xffffffffffffffff,
+    stack UE4SS +1c8870 < +295a0c < +295218 < +277fec < +3a6bce < +3b094a. Three guest crashes (17 Nov
+    17:39, 18 Nov 02:26 and 02:40) have exactly that stack; the last was made on purpose (the third
+    registration did it). The repro's timers also ENDED themselves (returned true), so "registered from
+    inside a callback" and "a timer ending" are not told apart. The mod does neither: its three timers
+    are registered once at load (`main.lua` `start()`, which also calls `Input.start`) and always return
+    false. Drive repeated test actions from Python, one bridge call each.
+    `safety.lua` blamed whatever was on probation (the guest HUD stand-in) - wrongly.
+  - **Rig: after stopping ONE copy by hand (`taskkill`), `coop_test.py guest-only` does not see the new
+    copy** (its stale bridge slot is still listed) and times out with the copy at the main menu: tell it
+    to join with `rt.join <address>` through the bridge. A click fired the instant after moving and
+    re-aiming the guest BY SCRIPT can do nothing - on both games (control, 18 Nov: 2 of 3 acted at once,
+    3 of 3 after a 5 s wait; the one that failed failed on the guest's own game too - its camera and
+    look-at had not caught up). Three "replayed but nothing happened" clicks in these sessions each came
+    within about a second of such a move; wait a few seconds before the first click.
+  - **Launching the host through Steam can stall on Steam's "Unable to Sync" dialog** (Steam offline). The
+    rig can start the host exe directly with `SteamAppId` set, as it does the guest, then `host-attach`.
+  - **A hook on `..._K2Node_EnhancedInputActionEvent_N` fires for every sibling.** Registered on the
+    "Started" stub of Input_Main-Trigger (`_20`), the callback ran for `_19` (Triggered, every frame the
+    button is down) and `_21` (Completed) too: 10-16 firings per 100 ms click, the three counters always
+    equal. (The names differ only by the trailing number, which an FName keeps apart from the text.)
+    guestinput's press-at-the-event therefore sends on the first frame of a run only (GetFrameCount).
+  - **Collision of tapes is not what differs.** Host: 390 of 479 tapes with actor collision off (shelved),
+    89 on (83 rented and hidden, 6 loose). Guest: all 396 off. A guest cannot click a tape lying loose on
+    the floor in its own game (the host's replay can); shelf clicks trace alike on both.
+  - **Costs on a guest (396 tapes, 134 shelves):** `UE.findAll` of the tapes 1.9 ms, of the shelves
+    0.45 ms; a tape's place through `UE.TryGet`/`UE.valid`/`UE.vec` 20 us, as raw properties in one pcall
+    7 us, through `K2_GetActorLocation` 12 us. The dev bridge's tracing adds ~0.5 ms to each list.
+  - **The store may have a cashier.** The drawer opened and shut by itself during the test (an employee
+    rang customers up); do not read that as a guest's click.
+  - **TalkSystem and player 0**: see talksync.lua ("the host's own controls").
+  - Money_Base "Move object to locations" takes Lua tables for its two arrays (transforms as
+    `{Rotation={X,Y,Z,W}, Translation, Scale3D}`); a struct out-parameter (Return Stack Height) comes
+    back as nested tables. A bridge snippet's globals go in its own environment: use `_G.X = ...`.
+- Not yet run in the game: a real cash sale by a guest (coins, taking one back, the end of the sale),
+  the hand-over to a customer who asked for something, the reserved / for-sale stickers, the talk fix
+  triggering by itself, bodies at machines other than the register and the catalogue.
+- Tapes (17 Nov 2026, 150 ms rig): on one guest right-click at a full slot the host's replay put the
+  guest's tape away (its trace landed on a neighbouring empty slot) while the guest's own game stacked
+  the tape it aimed at; the slots the guest aimed at stayed full on the host. Settled state matched
+  (the host wins), but the guest sees its pick turn into a put-away. Measure first, per click: which
+  title each side took and which host slot changed (not via the look-at pointer - it crashed a probe).
+- Not yet run in the game: 1.9.5's mouse-wheel forwarding, the shelf-slot fill, put-back runs, and the
+  slot pass's frame cost on a guest. `rt.diag` "Carrying" now keeps the longest FULL slot pass (all
+  tapes and both turns at once: a new shelf, or `forceFull` after every correction) apart from the longest
+  of the others - the suspected source of the unexplained 10-18 ms passes.
+- 2 Dec 2026 review of the 1.9.5 work (offline, the mod's checks only): a guest who LEAVES while seated
+  at a host-worked machine left its drag cursor bound to the gone pawn, drag possibly running
+  (machines.lua `giveBackLeft`: End Trace distance Fct(false), Initial-Collision back to 3, Toggle Input
+  true outside a guest window - Force End of Main Trigger minus its HUD call, which would restyle the
+  HOST's crosshair); tillmoney.lua paired a twin with a host bill already about at the click (now only
+  newer ones: `before` paths); mirror.lua's guest remembered one sticker list while the host splits
+  >24 places over several messages; RewindNative 4's engine-tick callback (`Native.frameStart`, so far
+  only a dev probe) is opt-in (`Config.NativeFrame == true`) - its registration across the DLL boundary
+  (a `std::function` handed to UE4SS's `Hook::RegisterEngineTickPostCallback`) has not been run in the
+  game.
 - Done since (measured, two copies): the guest HUD shows product-in-hand and look-at details.
   The plan written here first - answer `GetGameMode` with the HUD widget - could not have
   worked: the widget implements `UI_Interface_C`, but every one of its interface events is an

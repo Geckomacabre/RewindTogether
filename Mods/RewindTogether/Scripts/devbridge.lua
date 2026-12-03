@@ -80,9 +80,31 @@ end
 -- (ue.lua, UE.pin). Dev only, a few kilobytes a session.
 local kept = {}
 
+--[[
+    NO HOOKS ON THE ENGINE'S OWN FUNCTIONS FROM A SNIPPET. MEASURED (3 Dec
+    2026, both copies, the player on the guest): a recorder snippet hooked
+    /Script/Engine.AudioComponent:Play and five GameplayStatics sound
+    functions. UE4SS hooks a native function by swapping its function
+    pointer; within 0.3 s it logged "Tried to execute UFunction::FuncPtr hook
+    but there was no function map entry" for a Blueprint anim notify
+    (AN_FootStep Received_Notify), and both games' game threads spun inside
+    UE4SS's hook dispatch for good (stacks read from the live processes:
+    engine -> UE4SS -> engine, the same frames on both). The mod's own hooks
+    are Blueprint functions, events and RPCs, which go through ProcessEvent;
+    a snippet that asks for a /Script/ function is refused.
+]]
+local function guardedHook(path, ...)
+    if type(path) == "string" and path:find("^/Script/") then
+        error("bridge: no hooks on the engine's own functions (" .. path .. ") - they froze both games (devbridge.lua)", 2)
+    end
+    return RegisterHook(path, ...)
+end
+Bridge._guardedHook = guardedHook
+
 local function runLua(code)
     local out = {}
     local env = setmetatable({
+        RegisterHook = guardedHook,
         P = function(...)
             local parts = {}
             for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end

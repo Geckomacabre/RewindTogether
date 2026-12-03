@@ -46,6 +46,35 @@ public class ModManagerTests
     }
 
     [Fact]
+    public void An_unreadable_installed_json_stops_an_install_instead_of_forgetting_every_mod()
+    {
+        // Before: a manifest another program held open read as "no mods installed", and the install
+        // then saved that empty list over it - every earlier record was lost.
+        using var t = new TempDir();
+        var g = Fixtures.FakeGame(t);
+        string manifestPath = t.Combine("installed.json");
+        var mgr = new ModManager(g, manifestPath);
+        Fixtures.InstallZip(mgr, Fixtures.Zip(t, "a.zip", ("A/Scripts/main.lua", "a")), Who("a"));
+        byte[] before = File.ReadAllBytes(manifestPath);
+        string zipB = Fixtures.Zip(t, "b.zip", ("B/Scripts/main.lua", "b"));
+
+        using (new FileStream(manifestPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Throws<IOException>(() => Fixtures.InstallZip(mgr, zipB, Who("b")));
+            Assert.Throws<IOException>(() => mgr.SetEnabled("a", false));
+            Assert.Throws<IOException>(() => mgr.Uninstall("a"));
+        }
+
+        Assert.Equal(before, File.ReadAllBytes(manifestPath));
+        Assert.False(Directory.Exists(Path.Combine(g.Ue4ssModsDir, "B")));
+        Assert.True(Directory.Exists(Path.Combine(g.Ue4ssModsDir, "A")));
+        Assert.True(ModsTxt.Load(g.ModsTxt).IsEnabled("A"));
+        // Readable again: the next install keeps the earlier record.
+        Fixtures.InstallZip(mgr, zipB, Who("b"));
+        Assert.Equal(new[] { "a", "b" }, mgr.Managed().Select(m => m.Id).OrderBy(x => x));
+    }
+
+    [Fact]
     public void Disable_and_enable_a_Lua_mod_flip_mods_txt_and_park_enabled_txt()
     {
         using var t = new TempDir();

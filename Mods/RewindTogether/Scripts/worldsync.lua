@@ -56,6 +56,7 @@ local BUYABLE = {
 }
 
 local function nameOf(actor)
+    if not UE.valid(actor) then return nil end   -- a null object's name is a crash, not an error (carrysync.lua)
     local ok, n = pcall(function() return actor:GetFName():ToString() end)
     return ok and n or nil
 end

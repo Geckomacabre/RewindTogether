@@ -119,6 +119,7 @@ local function distance(a, b)
 end
 
 local function nameOf(actor)
+    if not UE.valid(actor) then return nil end     -- a null object's name is a crash, not an error (carrysync.lua)
     local n = nil
     pcall(function() n = actor:GetFName():ToString() end)
     return n

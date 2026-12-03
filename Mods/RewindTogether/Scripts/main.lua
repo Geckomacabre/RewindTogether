@@ -48,6 +48,7 @@ local Chat        = require("chat")
 local Sync        = require("sync")
 local Hud         = require("hud")
 local CarrySync   = require("carrysync")
+local TillMoney   = require("tillmoney")
 local World       = require("worldsync")
 local SkinSync    = require("skinsync")
 local NpcSync     = require("npcsync")
@@ -73,8 +74,11 @@ local Native      = require("native")
 --- so a crash in a module's own code is put down to that module, and into the
 --- dev bridge's trace when that is on.
 local currentPhase = nil
+local Prof = require("prof")
+
 local function phase(name)
     currentPhase = name
+    if Prof.on then Prof.phase(name) end
     DevBridge.phase(name)
     Safety.phase(name)
 end
@@ -423,6 +427,9 @@ local function tick()
             Repairs.reset()
             Bodies.reset()
             Character.reset()
+            CarrySync.reset()
+            TillMoney.reset()
+            require("propsmooth").reset()
         end
     end
 
@@ -502,6 +509,12 @@ local function tick()
     -- Guest-side: the money/clock HUD only a GameMode ever builds. hud.lua.
     phase("Hud.tick") Hud.tick(now)
     phase("CarrySync.tickGuest") CarrySync.tickGuest(now)
+    -- A guest's own bills and coins at the till (tillmoney.lua).
+    phase("TillMoney.tickGuest") TillMoney.tickGuest(now)
+    -- Things the host moves glide on this screen too, not in tenth-of-a-second
+    -- jumps (propsmooth.lua). Guest only. (No local here: the chunk is near
+    -- Lua's limit of 200.)
+    phase("PropSmooth.tickGuest") require("propsmooth").tickGuest(now)
 
     if UE.IsServer() then
         phase("World.tickHost") World.tickHost(now)
@@ -597,6 +610,22 @@ local function start()
     Safety.report()
     Safety.reportConfig()
 
+    -- The DLL's own clock for the profiler (prof.lua), and its per-frame
+    -- callback: registered HERE, as the script loads and beside the mod's own
+    -- timers below - never later from a tick (native.lua, Native.frameStart).
+    if Native.clockUs() then Prof.useClock(Native.clockUs) end
+    --
+    -- OFF unless config.lua says `Config.NativeFrame = true` (checked with
+    -- == true, like the animation search in bodies.lua: a missing value must
+    -- not switch it on). It hands UE4SS a callback to run on every engine
+    -- tick, across the DLL boundary, and so far all it runs is a dev probe -
+    -- nothing a player gets anything from - and its registration has not been
+    -- recorded as run in the game (2 Dec 2026). A crash there would be every
+    -- player's, at every launch. Turn it on for the in-game check, and for
+    -- good only with the work it is for (a prop gliding between the host's
+    -- updates) and a run that shows it safe.
+    if Config.NativeFrame == true then Native.frameStart() end
+
     if Config.SafeMode then
         Log.warn("SafeMode is on: nametags and the in-game overlay are disabled.")
     end
@@ -634,6 +663,8 @@ local function start()
     Sync.init(Config)
     Hud.init(Config)
     CarrySync.init(Config)
+    TillMoney.init(Config)
+    require("propsmooth").init(Config)
     World.init()
     SkinSync.init(Config)
     NpcSync.init(Config)
@@ -689,12 +720,26 @@ local function start()
         -- queued, or the till's burst is on; the same game thread, between
         -- frames, as the tick.
         local function fast()
-            if not (Chan.hasWork() or GuestInput.tillBurst()) then return end
+            if not (Chan.hasWork() or GuestInput.tillBurst() or TillMoney.waiting() or CarrySync.busy()
+                    or Mirror.busy() or require("machines").dragging()) then return end
             UE.beginFrame()
             local mode = UE.GetNetMode()
             if mode == 2 or mode == 3 then
                 phase("Chan.pump (fast)") Chan.pump()
                 if UE.IsServer() then phase("GuestInput.fastHost") GuestInput.fastHost(os.clock()) end
+                -- The host's copy of a bill this guest has just slid onto the
+                -- counter: hidden as it appears (tillmoney.lua).
+                if TillMoney.waiting() then phase("TillMoney (fast)") TillMoney.tickGuest(os.clock()) end
+                -- A throw of this guest's own that was really an offer to a
+                -- customer: back in the hand before it has gone far (carrysync.lua).
+                if CarrySync.busy() then phase("CarrySync (fast)") CarrySync.fast(os.clock()) end
+                -- A drag at a machine (the return desk's rewinder door, a cup):
+                -- the guest's hand to the host and the parts it moves back to
+                -- the guests on every pass, not ten and five times a second.
+                if require("machines").dragging() then
+                    phase("Machines (fast)") require("machines").fastGuest(os.clock())
+                end
+                if Mirror.busy() then phase("Mirror (fast)") Mirror.fast(os.clock()) end
             end
             UE.endFrame()
             phase(Safety.IDLE)

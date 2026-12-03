@@ -63,6 +63,7 @@ local Safety = require("safety")
 local Native = require("native")
 
 local Hud = {}
+Hud._waitForPress = true     -- handTick, below; the dev bridge can turn it off (before/after)
 
 local RISKY_OP   = "putting the store HUD on a guest's screen"
 local WIDGET     = "UI_Player_Interface_C"
@@ -369,6 +370,27 @@ local function handTick(now)
     if not UE.valid(mine) then mine = nil end
     if held == nil and mine == nil then return end
     if held ~= nil and mine ~= nil and UE.sameObject(held, mine) then return end
+    --[[
+        NOT WHILE A PRESS IS ON ITS WAY. MEASURED (2 Dec 2026, a per-frame
+        recorder on a guest stacking tapes through 150 ms): the host's answer
+        to a take is two tapes moving - the one in hand onto the stack, the
+        new one into the hand - and each replicates by itself, often in
+        different packets. Between the two the hand socket is empty, and this
+        emptied the guest's hand ("Set Object Hold"(nil)): the hand panel
+        went, and the guest's own game, which had the tape in hand, took the
+        next click for a click with empty hands - 67 ms after the first tape
+        moved, on every take. Within the time the host's answer may take
+        (carrysync.lua SETTLE) the hand is only filled when this game has
+        nothing in it; emptied or changed only once the host has answered
+        the press (carrysync.lua "THE HOST ANSWERS EACH PRESS"), and
+        carrysync.lua puts the whole record right then too.
+    ]]
+    local waiting = false
+    pcall(function() waiting = require("carrysync").awaitingAnswer() end)
+    if Hud._waitForPress and waiting and not (mine == nil and held ~= nil) then
+        hand.waited = (hand.waited or 0) + 1
+        return
+    end
     -- Not UE.TryCall: it packs its arguments in a table, and a lone nil (an
     -- empty hand) would vanish instead of reaching the engine as null.
     if pcall(function() pawn["Set Object Hold"](pawn, held) end) then

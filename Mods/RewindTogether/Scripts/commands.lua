@@ -59,6 +59,7 @@ local HELP = {
     { "rt.overlay",        "Toggle the in-game overlay" },
     { "rt.menu",           "Diagnose the main-menu button injection" },
     { "rt.safety",         "What got switched off after a crash (reset to retry)" },
+    { "rt.prof [start|stop]", "Where the mod's time goes: start it, then rt.prof to read it" },
     { "rt.native [test]",  "The native helper (RewindNative.dll): status, or HOST: prove the guest redirect" },
     { "rt.config",         "Check config.lua for mistakes" },
     { "rt.diag",           "Dump diagnostics for bug reports" },
@@ -197,6 +198,13 @@ handlers["rt.status"] = function(_, dev)
     local c = Chan.stats()
     out(dev, ("  Sync channel: sent %d, failed %d, received %d%s")
         :format(c.sent, c.failed, c.received, c.listening and "" or " (not listening yet)"))
+    -- A guest's presses on the host: copies dropped, presses held back for
+    -- the one before them, given up on, and dropped as too late or stale
+    -- (rpcchan.lua, "IN THE ORDER THEY WERE PRESSED").
+    if (c.copies + c.held + c.late + c.stale) > 0 then
+        out(dev, ("  Guest presses: %d copies dropped, %d held for the one before, %d waits given up, %d too late, %d stale")
+            :format(c.copies, c.held, c.gaveUp, c.late, c.stale))
+    end
     if not UE.IsStandalone() and c.sent == 0 and c.received == 0 then
         out(dev, "     nothing has crossed it yet - give it a few seconds after joining")
     end
@@ -419,6 +427,26 @@ handlers["rt.menu"] = function(_, dev)
     return true
 end
 
+handlers["rt.prof"] = function(params, dev)
+    local Prof = require("prof")
+    local word = tostring(params[1] or ""):lower()
+    if word == "start" then
+        Prof.start()
+        out(dev, "Profiling the mod's tick. rt.prof shows what it has seen; rt.prof stop ends it.")
+        return true
+    elseif word == "stop" then
+        Prof.stop()
+    end
+    for _, line in ipairs(Prof.report(tonumber(params[2]) or 20)) do out(dev, line) end
+    local f = require("native").frameStats()
+    if f then
+        out(dev, ("The native frame: %s, %d frame(s), %.1f us each on average, the longest %.2f ms, %d fault(s)%s"):format(
+            f.registered and "running" or ("not running (" .. tostring(f.why) .. ")"), f.frames,
+            f.frames > 0 and f.sumUs / f.frames or 0, f.maxUs / 1000, f.faults, f.off and " - SWITCHED OFF" or ""))
+    end
+    return true
+end
+
 handlers["rt.safety"] = function(params, dev)
     if tostring(params[1] or ""):lower() == "reset" then
         local n = Safety.reset()
@@ -496,6 +524,11 @@ handlers["rt.diag"] = function(_, dev)
     for _, line in ipairs(require("staffbook").report()) do out(dev, "  " .. line) end
     for _, line in ipairs(require("calendar").report()) do out(dev, "  " .. line) end
     for _, line in ipairs(require("repairs").report()) do out(dev, "  " .. line) end
+    -- 1.9.5's carrying (hand, stack, slots, wheel, hold-back) and a guest's
+    -- own bills at the till: their lines were written but shown nowhere.
+    for _, line in ipairs(require("carrysync").statusLines()) do out(dev, "  " .. line) end
+    for _, line in ipairs(require("tillmoney").statusLines()) do out(dev, "  " .. line) end
+    for _, line in ipairs(require("propsmooth").statusLines()) do out(dev, "  " .. line) end
     out(dev, "  Set LogLevel = \"debug\" in config.lua for full detail.")
     return true
 end

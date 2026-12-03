@@ -59,6 +59,7 @@
 local Log    = require("log")
 local UE     = require("ue")
 local Safety = require("safety")
+local Prof   = require("prof")
 local Chan   = require("rpcchan")
 local NpcLook = require("npcsync").look
 
@@ -566,11 +567,94 @@ local function crouchRise(pawn, key)
     return (standHalf[key] or half) - half
 end
 
+--[[
+    AT A MACHINE. REPORTED (17 Nov 2026, with screenshots from both screens):
+    another player on the register stands in the floor mat to the ankles, and
+    one reading the catalogue stands inside the desk. A machine glides the
+    player's pawn - the carrier of a first-person camera, which single player
+    never draws - to wherever the view has to be, with collision and walking
+    off (MachineActor: movement mode None). MEASURED at the till: the pawn at
+    the register's PlayerView, 2 cm lower than a pawn stands, on top of a mat.
+
+    So while a pawn is at a machine its body is parked instead: on the way
+    from where the player last stood walking to where the pawn is now, as far
+    as nothing solid is in between at knee height (the desk stops it; nothing
+    does at the register), and with its feet on whatever floor is there (a
+    trace down: the mat). Worked out when the pawn arrives, kept as numbers.
+]]
+local MOVE_NONE, MOVE_WALKING = 0, 1
+local PARK_SHORT   = 30.0     -- cm the body stops short of what is in the way
+local PARK_FAR     = 400.0    -- cm: further than a machine's reach, the pawn was put there by something else
+local FEET_UP      = 2.15     -- cm a standing pawn's feet are above the floor (measured: pawn Z 92.15, half-height 90)
+local stoodAt, parked = {}, {}
+
+local function traceTo(from, to)
+    local ksl, w = UE.GetKismetSystemLibrary(), UE.GetWorld()
+    if not (UE.valid(ksl) and UE.valid(w)) then return nil, nil end
+    local out, hit = {}, false
+    pcall(function() hit = ksl:LineTraceSingle(w, from, to, 0, false, {}, 0, out, true, {}, {}, 0) end)
+    local d, z = nil, nil
+    if hit == true then
+        d = tonumber(out.Distance)
+        pcall(function() z = tonumber(out.ImpactPoint.Z) end)
+    end
+    UE.releaseOut(out)
+    return d, z
+end
+
+local function park(key, at)
+    local s = stoodAt[key]
+    local half = standHalf[key] or 90.0
+    local feet = (s and s.Z or at.Z) - half
+    local x, y = at.X, at.Y
+    if s then
+        local dx, dy = at.X - s.X, at.Y - s.Y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d > PARK_FAR then return nil end
+        if d > 1.0 then
+            local knee = feet + 45.0
+            local free = traceTo({ X = s.X, Y = s.Y, Z = knee }, { X = at.X, Y = at.Y, Z = knee })
+            if free and free < d - 5.0 then
+                local stop = math.max(0.0, free - PARK_SHORT)
+                x, y = s.X + dx / d * stop, s.Y + dy / d * stop
+            end
+        end
+    end
+    local _, floor = traceTo({ X = x, Y = y, Z = feet + 60.0 }, { X = x, Y = y, Z = feet - 60.0 })
+    return { X = x, Y = y, Z = (floor or (feet - FEET_UP)) + FEET_UP, forX = at.X, forY = at.Y, forZ = at.Z }
+end
+
+--- The mesh's place in the pawn's own frame while the pawn is at a machine;
+--- nil while it walks (and where it walks is remembered).
+local function machineOffset(pawn, key)
+    local mode = UE.TryGet(UE.TryGet(pawn, "CharacterMovement"), "MovementMode")
+    local at, yaw = nil, 0.0
+    pcall(function() local l = pawn:K2_GetActorLocation() at = { X = l.X, Y = l.Y, Z = l.Z } end)
+    if mode ~= MOVE_NONE or not at then
+        parked[key] = nil
+        if mode == MOVE_WALKING and at then stoodAt[key] = at end
+        return nil
+    end
+    local p = parked[key]
+    if p == nil or math.abs(p.forX - at.X) + math.abs(p.forY - at.Y) + math.abs(p.forZ - at.Z) > 3.0 then
+        p = park(key, at) or false                      -- the pawn has (been) moved: again
+        parked[key] = p
+    end
+    if not p then return nil end
+    pcall(function() yaw = UE.rot(pawn:K2_GetActorRotation()).Yaw end)
+    local dx, dy, r = p.X - at.X, p.Y - at.Y, math.rad(yaw)
+    local c, s = math.cos(r), math.sin(r)
+    return { X = dx * c + dy * s, Y = dy * c - dx * s, Z = p.Z - at.Z }
+end
+
 --- Where the mesh belongs now: dress()'s place, raised as much as the capsule
---- is shorter (see "Crouching and jumping").
+--- is shorter (see "Crouching and jumping") - or, at a machine, where the body
+--- is parked.
 local function wantedOffset(pawn, key)
     local want = placed[key]
     if not want then return nil end
+    local atMachine = (cfg == nil or cfg.BodyAtMachines ~= false) and machineOffset(pawn, key) or nil
+    if atMachine then return atMachine end
     local rise = crouchRise(pawn, key)
     if math.abs(rise) < 0.5 then return want end
     return { X = want.X, Y = want.Y, Z = want.Z + rise }
@@ -1418,7 +1502,7 @@ local function keepFeetDown(pawn, key)
     local want = wantedOffset(pawn, key)
     if not want then return end
     local base = readVec(pawn, "BaseTranslationOffset")
-    if base and near(base.Z, want.Z) then return end
+    if base and near(base.Z, want.Z) and near(base.X, want.X) and near(base.Y, want.Y) then return end
     UE.TrySet(pawn, "BaseTranslationOffset", want)
     local comp = UE.TryGet(pawn, "Mesh")
     if UE.alive(comp) then setRelLocation(comp, want) end
@@ -1731,22 +1815,31 @@ function Bodies.tick(now)
     othersFromMine = UE.IsServer()
     if turning then hookTurning(now) end
     local seen = {}
+    -- (Prof.lap: rt.prof tells these steps apart. Nothing when it is off.)
+    local m = Prof.on and Prof.clock() or nil
     for _, p in ipairs(UE.findAll("Player_Character_C") or {}) do
         if UE.alive(p) and not UE.sameObject(p, mine) then
             local k = nil
             pcall(function() k = p:GetFullName() end)
+            if m then m = Prof.lap("bodies: find the other players", m) end
             local _, speed = pcall(feedAnimation, p, k)
+            if m then m = Prof.lap("bodies: feedAnimation", m) end
             if k and handsOn[k] then
                 pcall(keepInHands, p)
+                if m then m = Prof.lap("bodies: keepInHands", m) end
                 pcall(spreadStack, p)
+                if m then m = Prof.lap("bodies: spreadStack", m) end
             end
             if k and placed[k] and cfg.BodyPoses ~= false then
                 pcall(keepFeetDown, p, k)
+                if m then m = Prof.lap("bodies: keepFeetDown", m) end
                 pcall(holdPose, p, k, now)
+                if m then m = Prof.lap("bodies: holdPose", m) end
             end
             if k and turning then
                 pcall(turnTick, p, k, tonumber(speed) or 0.0)
                 seen[addressOf(p) or 0] = true
+                if m then m = Prof.lap("bodies: turnTick", m) end
             end
         end
     end
@@ -1754,6 +1847,7 @@ function Bodies.tick(now)
         if not seen[addr] then facing[addr] = nil end
     end
     pcall(unspread)
+    if m then m = Prof.lap("bodies: unspread", m) end
 
     -- Animation runs every tick. Dressing is the expensive part and stays on
     -- the poll below; matching a walk cycle to a moving player cannot be.

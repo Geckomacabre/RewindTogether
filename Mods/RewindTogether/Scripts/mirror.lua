@@ -45,6 +45,7 @@ local P = {
     cart     = "/Game/VideoStore/asset/prop/vhs/Cartridge_Base.Cartridge_Base_C",
     console  = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Console-Base.ConsoleRental_Console-Base_C",
     mat      = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Mat.ConsoleRental_Mat_C",
+    till     = "/Game/VideoStore/asset/prop/CheckOut/MembershipMachine.MembershipMachine_C",
 }
 
 -- { class path, function, argument kinds } - "b" bool, "n" number. The
@@ -85,6 +86,43 @@ local LIST = {
     { P.mat,      "Set VHS Drawer Animation",               "b" },
     { P.mat,      "Set Game Drawer Animation",              "b" },
     { P.mat,      "Set Visible Test Cable",                 "bn" },
+    -- REPORTED (17 Nov 2026): "the guest game doesn't have the reserved
+    -- stickers on the cases". A customer who has picked a tape out reserves it
+    -- (Cartridge_Base Toggle Reserved Sticker @771: a sticker component made
+    -- on the spot), and a tape put up for sale wears its own - the host's
+    -- copies only. At the end of the list: what travels is the place in it.
+    -- The fourth word: only a change of a sticker that is really there is
+    -- sent (stickerEvent, below).
+    { P.cart,     "Toggle Reserved Sticker",                "b", "r" },
+    { P.cart,     "Toggle Selling Sticker",                 "b", "s" },
+    --[[
+        THE MACHINES' OWN SOUNDS. REPORTED (live, 3 Dec 2026, the player on
+        a guest): "there is no audio at the return desk", and none at the
+        till. Every one of these sounds is the machine's own audio component
+        played from Blueprint logic that runs where the machine is worked -
+        the host - and a sound played there is not sent anywhere. Read off
+        the dumps: the scanner's beep (Scanner "Play Sound Scan", called by
+        Scan Product - the return desk's and the till's), the drop box's
+        beep, its two doors and a tape dropping in (DropBox "SFX - ..."),
+        the register's bell (MembershipMachine "sfx - Play Bell sound"), the
+        rewinder starting to rewind and giving the tape back (its "Door
+        Close Event - Start Rewinding" / "Stop Rewinding" play Audio_Rewinding
+        and Audio_Door, among things that are the host's business: for those
+        two only the sound is played on the guest - "audio" below). Each is
+        played on the guest's own copy of that machine, where it stands, so
+        it is as loud as it would be there; the guest's own game never runs
+        any of them (the host works these machines for it), so nothing
+        plays twice. The tape case's sounds were already heard: they are
+        inside its Open / Close / Move animations, above.
+    ]]
+    { P.scanner,  "Play Sound Scan",                        "n" },
+    { P.dropbox,  "SFX - Beep Indicator",                   "" },
+    { P.dropbox,  "SFX - Play open outside door",           "" },
+    { P.dropbox,  "SFX - Play open small inside door",      "" },
+    { P.dropbox,  "SFX - Play product drop in storage",     "" },
+    { P.till,     "sfx - Play Bell sound",                  "" },
+    { P.rewinder, "Door Close Event - Start Rewinding",     "", nil, audio = "Audio_Rewinding" },
+    { P.rewinder, "Stop Rewinding",                         "", nil, audio = "Audio_Door", sound = "sfx - Insert Tape" },
 }
 -- Components watched by class: { name, "rel" | "world" }. A "world" one is
 -- read and put by its world place (its parent changes on the way).
@@ -93,8 +131,50 @@ local PARTS = {
     videotape_FullDetail_C = { { "Tape", "world" } },
 }
 local PARTS_EVERY = 0.2
+-- While a guest's drag is being replayed (machines.lua says so with poke()),
+-- the parts it moves are looked at on every pass of main.lua's fast pump
+-- instead: the door a guest drags shut came back to it in five steps a
+-- second, a fifth of a second behind its own hand on top of the connection.
+local PARTS_FAST  = 0.03
+local FAST_FOR    = 0.6      -- s after the last word of a drag
+local fastUntil   = 0
 local SEP, MAX_PER_MSG = "\t", 24
 local NEAR = 40.0          -- cm: the guest's copy of an actor is the nearest of its class within this
+
+--[[
+    ONLY A STICKER THAT IS THERE. REPORTED (18 Nov 2026, the guest's screen):
+    "the return desk is laggy". The game calls both Toggles with FALSE for
+    every ordinary tape whenever its state is set (Cartridge_Base @321: a
+    rental at the checkout, a return, every tape at load) - and 1.9.5's first
+    cut sent each one. MEASURED on the guest: 73 such lines in 75 seconds of
+    an open store, in bursts of 6 to 11, each costing 11 ms (the guest looks
+    for its copy among 415 tapes) - freezes of 60 to 120 ms. Not one of them
+    was for a tape with a sticker.
+
+    So the host keeps which tapes it knows wear which sticker (by address: a
+    number, and a stale one only costs a line), from the Toggles it sees and
+    from its own list of reserved / for-sale tapes (stickerLines). "On" is
+    sent once; "off" only for a tape it knows had it.
+]]
+local stickered = {}       -- host: tape address -> { r = true, s = true }
+
+local function stickerEvent(kind, tape, on)
+    local addr = nil
+    pcall(function() addr = tape:GetAddress() end)
+    if not addr then return false end
+    local st = stickered[addr]
+    if on == true then
+        if st and st[kind] then return false end
+        st = st or {}
+        st[kind] = true
+        stickered[addr] = st
+        return true
+    end
+    if not (st and st[kind]) then return false end
+    st[kind] = nil
+    if next(st) == nil then stickered[addr] = nil end
+    return true
+end
 
 local queue = {}           -- host: lines waiting for the next tick
 local partsNext = 0
@@ -127,12 +207,15 @@ local function hookAll(now)
         local addr = nil
         if UE.valid(f) then pcall(function() addr = f:GetAddress() end) end
         if addr and hooked[path] ~= addr then
-            local index, kinds = i, e[3]
+            local index, kinds, sticker = i, e[3], e[4]
             local ok = pcall(function()
                 RegisterHook(path, function(ctx, a1, a2, a3, a4)
                     if not UE.IsServer() or #queue >= 200 then return end
                     local self = ctx
                     pcall(function() self = ctx:get() end)
+                    -- Before anything is asked of the engine: most of these
+                    -- calls are "off" for a tape that never had one.
+                    if sticker and not stickerEvent(sticker, self, argOf(a1)) then return end
                     local at = nil
                     pcall(function() at = UE.vec(self:K2_GetActorLocation()) end)
                     if not at then return end
@@ -195,18 +278,162 @@ local function collectParts()
     end
 end
 
---- Host, every tick: hook what has loaded; send what was played and moved.
-function Mirror.tickHost(now)
-    if not UE.IsServer() then return end
-    hookAll(now)
-    -- Only while it can matter: a guest at a machine, or a tape case out
-    -- (somebody is rewinding - the host too, with guests watching).
-    if now >= partsNext and Chan.isReady() then
-        partsNext = now + PARTS_EVERY
-        if require("machines").anySeated() or #(UE.findAll("videotape_FullDetail_C") or {}) > 0 then
-            collectParts()
+--[[
+    THE STICKERS THAT WERE THERE BEFORE A GUEST CAME. The two lines at the
+    end of LIST send a sticker when it is put on or taken off. MEASURED
+    (17 Nov 2026, two copies): that is not enough - the host showed "reserved"
+    on four tapes in the store, a guest who had joined after they were
+    reserved on two (the two reserved since). What a tape is - reserved, for
+    sale - is its "Error" (7 and 8: Cartridge_Base @376 / @396, and measured:
+    8 tapes with 7, every one with the sticker; 1 with 8, with its own), and
+    Error does not replicate (a guest's copies: 0).
+
+    So the host also sends where every reserved and for-sale tape in the
+    store stands: a few seconds after a guest joins, again a little later
+    (for tapes that guest had not been sent yet), and then now and again.
+    The guest puts the sticker on its own copy at each place - the game's
+    own Toggle, and only where the sticker is not showing already. One pass
+    over the tapes on each side (4 ms measured on the host), never per tape,
+    and on the guest only when the list is new to it.
+]]
+local ERR_RESERVED, ERR_SELLING = 7, 8
+local TAPES          = "Cartridge_Base_C"
+local STICKERS_EVERY = 45.0     -- s between the host's lists while guests are in
+local STICKERS_AFTER = { 4.0, 15.0 }   -- s after a guest joins
+local STICKER_NEAR   = 6.0      -- cm: the guest's copy of a tape stands where the host's does
+local COUNT_EVERY    = 2.0
+local stickers = { due = {}, nextCount = 0, guests = 0, periodic = 0, lists = {}, nLists = 0, missing = 0 }
+
+--- Host: "x,y,z,r|s" for every reserved / for-sale tape that stands in the store.
+local function stickerLines()
+    local out = {}
+    for _, t in ipairs(UE.findAll(TAPES) or {}) do
+        local e = tonumber(UE.TryGet(t, "Error"))
+        if e == ERR_RESERVED or e == ERR_SELLING then
+            -- Known to wear it from now on: its "off" will be sent (stickerEvent).
+            local addr = nil
+            pcall(function() addr = t:GetAddress() end)
+            if addr then
+                local st = stickered[addr] or {}
+                st[e == ERR_RESERVED and "r" or "s"] = true
+                stickered[addr] = st
+            end
+            local at = nil
+            pcall(function() at = UE.vec(t:K2_GetActorLocation()) end)
+            -- Out for rent, a tape waits at the world's origin: nowhere a guest could see it.
+            if at and not (at.X == 0 and at.Y == 0 and at.Z == 0) then
+                out[#out + 1] = ("%.1f,%.1f,%.1f,%s"):format(at.X, at.Y, at.Z, e == ERR_RESERVED and "r" or "s")
+            end
         end
     end
+    return out
+end
+
+local function sendStickers()
+    local lines = stickerLines()
+    local i = 1
+    while i <= #lines do
+        local fields, n = {}, 0
+        while i <= #lines and n < MAX_PER_MSG do
+            n = n + 1
+            fields["e" .. n] = lines[i]
+            i = i + 1
+        end
+        fields.n = tostring(n)
+        Chan.broadcast("stk", fields)
+    end
+    stats.stickersSent = (stats.stickersSent or 0) + #lines
+end
+
+--- Host: when is a list due? (A guest came in; or it has been a while.)
+local function stickersTick(now)
+    if now >= stickers.nextCount then
+        stickers.nextCount = now + COUNT_EVERY
+        local n = 0
+        for _, pc in ipairs(UE.GetAllPlayerControllers() or {}) do
+            if UE.alive(pc) and not UE.IsLocalController(pc) then n = n + 1 end
+        end
+        if n > stickers.guests then
+            for _, after in ipairs(STICKERS_AFTER) do stickers.due[#stickers.due + 1] = now + after end
+        end
+        if n == 0 then stickers.due = {} end
+        stickers.guests = n
+    end
+    if stickers.guests == 0 or not Chan.isReady() then return end
+    local send = false
+    for i = #stickers.due, 1, -1 do
+        if now >= stickers.due[i] then table.remove(stickers.due, i) send = true end
+    end
+    if now >= stickers.periodic then send = true end
+    if send then
+        stickers.periodic = now + STICKERS_EVERY
+        sendStickers()
+    end
+end
+
+--- Guest: the host's list. One pass over this game's tapes (about 10 ms: it
+--- reads where each of 400 stands), so only for a list that is new here - or,
+--- three times at most, one whose tapes were not all here yet (a reserved
+--- tape somebody is carrying stands nowhere the host's list says).
+---
+--- A list of more than MAX_PER_MSG places comes in several messages
+--- (sendStickers), each its own list here. 1.9.5 as first written
+--- remembered only the last one it had gone through, so with two messages
+--- each looked new every time and every one cost the pass again (found
+--- reading the code, 2 Dec 2026): each message's list is remembered now.
+local function onStickers(fields)
+    if not UE.IsClient() then return end
+    local want, parts = {}, {}
+    for j = 1, tonumber(fields.n) or 0 do
+        local x, y, z, k = (fields["e" .. j] or ""):match("^([%d%.%-]+),([%d%.%-]+),([%d%.%-]+),([rs])$")
+        if x then
+            want[#want + 1] = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z), k = k }
+            parts[#parts + 1] = fields["e" .. j]
+        end
+    end
+    if #want == 0 then return end
+    local sig, now = table.concat(parts, "|"), os.clock()
+    local seen = stickers.lists[sig]
+    if seen and now - seen.at < 120 and (seen.missing == 0 or seen.tries >= 3) then return end
+    if not seen then
+        -- A store whose stickers keep changing makes new lists: a few kept.
+        if stickers.nLists >= 16 then stickers.lists, stickers.nLists = {}, 0 end
+        seen = { tries = 0, missing = 0 }
+        stickers.lists[sig], stickers.nLists = seen, stickers.nLists + 1
+    end
+    local found, put = 0, 0
+    for _, t in ipairs(UE.findAll(TAPES) or {}) do
+        local at = nil
+        pcall(function() at = UE.vec(t:K2_GetActorLocation()) end)
+        if at then
+            for _, w in ipairs(want) do
+                if not w.done and math.abs(at.X - w.X) <= STICKER_NEAR and math.abs(at.Y - w.Y) <= STICKER_NEAR
+                   and math.abs(at.Z - w.Z) <= STICKER_NEAR then
+                    w.done = true
+                    found = found + 1
+                    local comp = UE.TryGet(t, w.k == "r" and "Reserved Sticker" or "Selling Sticker")
+                    if not (UE.valid(comp) and UE.TryGet(comp, "bVisible") == true) then
+                        local fn = w.k == "r" and "Toggle Reserved Sticker" or "Toggle Selling Sticker"
+                        if pcall(function() t[fn](t, true) end) then put = put + 1 end
+                    end
+                    break
+                end
+            end
+        end
+    end
+    seen.at, seen.missing, seen.tries = now, #want - found, seen.tries + 1
+    stickers.missing = 0
+    for _, l in pairs(stickers.lists) do stickers.missing = stickers.missing + (l.missing or 0) end
+    stats.stickerPasses = (stats.stickerPasses or 0) + 1
+    stats.stickersPut = (stats.stickersPut or 0) + put
+    if put > 0 and not stickers.announced then
+        stickers.announced = true
+        Log.info("tapes: %d reserved / for-sale sticker(s) the host's tapes had before you joined are on yours now", put)
+    end
+end
+
+--- Host: what is queued, to the guests.
+local function flush()
     if #queue == 0 then return end
     if not Chan.isReady() then queue = {} return end
     while #queue > 0 do
@@ -218,6 +445,40 @@ function Mirror.tickHost(now)
         fields.n = tostring(n)
         if Chan.broadcast("anim", fields) > 0 then stats.sent = stats.sent + n end
     end
+end
+
+--- Host (machines.lua): a guest's drag is being replayed right now.
+function Mirror.poke() fastUntil = os.clock() + FAST_FOR end
+
+--- Host, main.lua's fast pump: is there a drag to keep up with?
+function Mirror.busy() return os.clock() < fastUntil end
+
+--- Host, between ticks while a drag is on: the parts it moves, as they move.
+function Mirror.fast(now)
+    if not UE.IsServer() or now >= fastUntil or now < partsNext then return end
+    if not Chan.isReady() then return end
+    partsNext = now + PARTS_FAST
+    collectParts()
+    stats.fastPasses = (stats.fastPasses or 0) + 1
+    flush()
+end
+
+--- Host, every tick: hook what has loaded; send what was played and moved.
+function Mirror.tickHost(now)
+    if not UE.IsServer() then return end
+    hookAll(now)
+    stickersTick(now)
+    -- Only while it can matter: a guest at a machine, or a tape case out
+    -- (somebody is rewinding - the host too, with guests watching).
+    if now >= partsNext and Chan.isReady() then
+        -- Not a fifth of a second on while a drag is being kept up with:
+        -- MEASURED, that left the fast pass eight looks a second, not thirty.
+        partsNext = now + (now < fastUntil and PARTS_FAST or PARTS_EVERY)
+        if require("machines").anySeated() or #(UE.findAll("videotape_FullDetail_C") or {}) > 0 then
+            collectParts()
+        end
+    end
+    flush()
 end
 
 local function nearest(cls, at)
@@ -274,6 +535,18 @@ local function play(line)
         if kind == "b" then values[k] = (v == "1") elseif kind == "n" then values[k] = tonumber(v) or 0 end
     end
     if e[2] == "Flash Scanner Light" then values[4] = false end
+    if e.audio then
+        -- Only the sound of a host-only event (the names: literals from LIST).
+        local comp = UE.TryGet(actor, e.audio)
+        if not UE.valid(comp) then stats.missed = stats.missed + 1 return end
+        local sound = e.sound and UE.TryGet(actor, e.sound) or nil
+        if UE.valid(sound) then pcall(function() comp:SetSound(sound) end) end
+        if pcall(function() comp:Play(0.0) end) then
+            stats.played = stats.played + 1
+            stats.sounds = (stats.sounds or 0) + 1
+        end
+        return
+    end
     local fn = e[2]      -- a literal from LIST, never the message's text
     if pcall(function() actor[fn](actor, table.unpack(values, 1, #e[3])) end) then
         stats.played = stats.played + 1
@@ -290,18 +563,24 @@ end
 
 function Mirror.report()
     return { ("Machine animations: %d sent; guest: %d played, %d without a copy here"):format(
-        stats.sent, stats.played, stats.missed) }
+        stats.sent, stats.played, stats.missed),
+             ("Tape stickers (reserved / for sale): %d place(s) sent to guests; guest: %d put on, %d tape(s) not here yet"):format(
+        stats.stickersSent or 0, stats.stickersPut or 0, stickers.missing) }
 end
 
 function Mirror.reset()
-    queue, partsSent, partsNext, placeOf = {}, {}, 0, {}
+    queue, partsSent, partsNext, placeOf, stickered, fastUntil = {}, {}, 0, {}, {}, 0
+    stickers = { due = {}, nextCount = 0, guests = 0, periodic = 0, lists = {}, nLists = 0, missing = 0 }
 end
 
 function Mirror.init()
     Chan.on("anim", function(f) Log.guard("machine animations", onAnim, f) end)
+    Chan.on("stk", function(f) Log.guard("tape stickers", onStickers, f) end)
 end
 
 -- For the tests.
 Mirror._play, Mirror._queue = play, function() return queue end
+Mirror._stickerLines, Mirror._onStickers, Mirror._stats = stickerLines, onStickers, function() return stats end
+Mirror._stickerEvent = stickerEvent
 
 return Mirror

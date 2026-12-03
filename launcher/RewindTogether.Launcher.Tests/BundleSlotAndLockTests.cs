@@ -383,6 +383,32 @@ public class NativeDllAndLockTests
     }
 
     [Fact]
+    public void A_finished_uninstall_whose_cleanup_was_blocked_is_not_put_back_later()
+    {
+        // The uninstall succeeded, but something (an antivirus scan) held a file of the old copy,
+        // so staging could not be deleted. The next run must not "restore" the removed mod.
+        using var t = new TempDir();
+        var g = Fixtures.FakeGame(t);
+        var mgr = new ModManager(g, t.Combine("installed.json"), () => false);
+        InstallFolder(mgr, BundledMod.FolderFor(BundledModTests.MakeRelease(t)));
+
+        var txn = new FileTransaction(g);
+        txn.RemoveDirectory(g.RewindTogetherDir);
+        string aside = Directory.EnumerateFiles(txn.Folder, "main.lua", SearchOption.AllDirectories).Single();
+        using (new FileStream(aside, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            txn.Complete();
+            txn.Dispose();
+        }
+        Assert.True(Directory.Exists(txn.Folder));   // the cleanup really was blocked
+        Assert.False(Directory.Exists(g.RewindTogetherDir));
+
+        FileTransaction.CleanupStale(g, minAge: TimeSpan.Zero);
+
+        Assert.False(Directory.Exists(g.RewindTogetherDir));
+    }
+
+    [Fact]
     public void A_hand_installed_copy_with_a_native_folder_is_removed_safely()
     {
         using var t = new TempDir();

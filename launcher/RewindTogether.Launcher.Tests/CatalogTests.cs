@@ -136,6 +136,80 @@ public class DownloadAndChecksumTests
             new HttpDownloader().DownloadAsync("http://example.com/x.zip", t.Combine("x.zip"), null, null, null, CancellationToken.None));
     }
 
+    /// <summary>A server that accepts connections and never answers (a dead proxy, a captive portal).</summary>
+    private sealed class SilentServer : IDisposable
+    {
+        private readonly System.Net.Sockets.TcpListener _listener = new(System.Net.IPAddress.Loopback, 0);
+        private readonly List<System.Net.Sockets.TcpClient> _clients = new();
+        private readonly CancellationTokenSource _stop = new();
+
+        public SilentServer()
+        {
+            _listener.Start();
+            _ = Task.Run(async () =>
+            {
+                while (!_stop.IsCancellationRequested)
+                {
+                    try { var c = await _listener.AcceptTcpClientAsync(_stop.Token); lock (_clients) _clients.Add(c); }
+                    catch { return; }
+                }
+            });
+        }
+
+        public string Url(string path) => $"http://127.0.0.1:{((System.Net.IPEndPoint)_listener.LocalEndpoint).Port}{path}";
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+            lock (_clients) foreach (var c in _clients) c.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task A_server_that_never_answers_is_a_download_error_not_a_cancellation()
+    {
+        // Before: GetAsync waited for headers forever (no timeout), and HttpClient's own timeouts
+        // surfaced as a bare OperationCanceledException, which callers took for "the player cancelled".
+        using var t = new TempDir();
+        using var server = new SilentServer();
+        string dest = t.Combine("dl", "ue4ss.zip");
+        var downloader = new HttpDownloader { ResponseTimeout = TimeSpan.FromMilliseconds(500) };
+
+        var ex = await Assert.ThrowsAsync<DownloadException>(() =>
+            downloader.DownloadAsync(server.Url("/ue4ss.zip"), dest, null, null, null, CancellationToken.None));
+
+        Assert.Contains("did not answer", ex.Message);
+        Assert.False(File.Exists(dest));
+        Assert.False(File.Exists(dest + ".part"));
+    }
+
+    [Fact]
+    public async Task Cancelling_a_download_is_still_a_cancellation()
+    {
+        using var t = new TempDir();
+        using var server = new SilentServer();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        var downloader = new HttpDownloader { ResponseTimeout = TimeSpan.FromSeconds(30) };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            downloader.DownloadAsync(server.Url("/x.zip"), t.Combine("x.zip"), null, null, null, cts.Token));
+        Assert.False(File.Exists(t.Combine("x.zip.part")));
+    }
+
+    [Fact]
+    public async Task A_rate_limited_download_says_so()
+    {
+        using var t = new TempDir();
+        using var server = new FakeReleaseServer();
+        server.Serve("/x.zip", "slow down", status: 429);
+        var ex = await Assert.ThrowsAsync<DownloadException>(() =>
+            new HttpDownloader().DownloadAsync(server.Base + "/x.zip", t.Combine("x.zip"), null, null, null, CancellationToken.None));
+        Assert.Contains("429", ex.Message);
+        Assert.Contains("limiting", ex.Message);
+        Assert.False(File.Exists(t.Combine("x.zip.part")));
+    }
+
     [Fact]
     public void Sha256_helpers_normalise_case_and_prefix()
     {

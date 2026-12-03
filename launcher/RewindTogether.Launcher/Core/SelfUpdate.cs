@@ -100,7 +100,8 @@ public sealed class UpdateChecker
             using var resp = await Http.GetAsync(url, ct);
             if (resp.StatusCode == HttpStatusCode.NotFound) return null;
             if (!resp.IsSuccessStatusCode)
-                throw new UpdateException(resp.StatusCode == HttpStatusCode.Forbidden
+                // GitHub's unauthenticated rate limit answers 403, its secondary limit 429.
+                throw new UpdateException(resp.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests
                     ? "GitHub is limiting how often this PC can check for updates. Try again in an hour."
                     : $"GitHub answered \"{(int)resp.StatusCode} {resp.ReasonPhrase}\".");
             var release = ReleaseFeed.Parse(await resp.Content.ReadAsStringAsync(ct));

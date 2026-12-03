@@ -24,6 +24,7 @@
 local Log    = require("log")
 local UE     = require("ue")
 local Safety = require("safety")
+local Chan   = require("rpcchan")
 
 local Thrown = {}
 
@@ -47,7 +48,8 @@ local hooks = {}             -- function path -> the address it was hooked at
 local nextHook, nextFollow = 0, 0
 local falling = {}           -- actor path -> { at = next check, quiet = checks without a move }
 local count = 0
-local stats = { followed = 0 }
+local stats = { followed = 0, looseSent = 0, looseOn = 0, looseOff = 0, loosePasses = 0 }
+local looseDirty = false     -- host: the set of loose things changed since it was last sent
 
 local function noteToggle(ctx, onP)
     if not UE.IsServer() then return end
@@ -60,11 +62,13 @@ local function noteToggle(ctx, onP)
     if on == true then
         if not falling[path] and count < MAX_FALLING then
             falling[path], count = { at = 0, quiet = 0 }, count + 1
+            looseDirty = true
         elseif falling[path] then
             falling[path].at, falling[path].quiet = 0, 0
         end
     elseif falling[path] then
         falling[path], count = nil, count - 1
+        looseDirty = true
     end
 end
 
@@ -117,6 +121,7 @@ local function follow(now)
             -- Gone, hidden, the mesh IS the root (it replicates by itself), or
             -- held again.
             falling[path], count = nil, count - 1
+            looseDirty = true
         else
             local m = UE.vec(mesh:K2_GetComponentLocation())
             local r = UE.vec(a:K2_GetActorLocation())
@@ -131,27 +136,243 @@ local function follow(now)
                 end
             end
             f.quiet = moved and 0 or (f.quiet + 1)
+            -- Come to rest: where it lies now is where guests must find it.
+            if f.quiet == QUIET then looseDirty = true end
             f.at = now + ((f.quiet >= QUIET) and REST_EVERY or EVERY)
         end
       end
     end
 end
 
+
+--[[
+    A GUEST CAN PICK UP WHAT LIES LOOSE, TOO. REPORTED (2 Dec 2026, the user
+    playing a guest through 150 ms and 10% loss: "so broken"). MEASURED the
+    same minute with a per-frame recorder on both copies: a burst of left
+    clicks on tapes lying on the floor stacked them cleanly on the host, while
+    on the guest the first click did nothing, the next took a tape into the
+    hand that the host had in the stack, the hand flickered empty, and a click
+    with the host's tape in hand THREW it (back 0.2 s later) - every click.
+
+    The cause: the guest's own game answers each click from its own copy of
+    the world, and on it a tape lying loose cannot be clicked. The game makes
+    a thrown thing solid itself (PickupActor "Toggle Simulate Physic"(true):
+    SetActorEnableCollision(true), @14) - on the host, where the throw runs.
+    The guest's copy never runs it: measured, loose tapes lying low, host 11
+    solid and the guest 1 (its own throw). So the guest's trace went through
+    the tape: nothing to pick up, and with something in hand a click on
+    nothing throws it (PickupActor Throw, the game's own answer).
+
+    So the host says where its loose things lie - the ones this file already
+    follows (physics on: exactly the solid ones) and, once a session, the ones
+    a save brought back loose - and each guest makes its copy at that place
+    solid, and the one it made solid and the host no longer lists not solid
+    again. Only collision: physics stays the host's. Never a copy this game
+    threw itself (its own Toggle made that one solid, and its own pick-up
+    makes it not).
+]]
+local LOOSE_MSG      = "lse"
+local LOOSE_PER_MSG  = 24
+local LOOSE_GAP      = 0.5    -- s: changes sent at most this often
+local LOOSE_EVERY    = 10.0   -- s: the list again while guests are in (a lost or late one)
+local LOOSE_SCAN     = 60.0   -- s: the host looks for loose things it was not told of (a save's)
+local LOOSE_CM       = 8.0    -- cm: a guest's copy this near the host's place is that thing
+local lz = { sentAt = 0, every = 0, scanAt = 0, lastN = 0, seq = 0,
+                parts = {}, enabled = {}, sig = nil, appliedAt = -1e9 }
+
+--- Host: things lying loose that nothing follows yet (a save restores them
+--- with physics on before the hook is there). Solid, not hidden, the mesh
+--- off its actor: what Toggle Simulate Physic(true) leaves.
+local function scanLoose()
+    for _, a in ipairs(UE.findAll("PickupActor_C") or {}) do
+        if count >= MAX_FALLING then break end
+        local ok, on = pcall(function() return a:GetActorEnableCollision() end)
+        if ok and on == true and UE.TryGet(a, "bHidden") ~= true then
+            local mesh = UE.TryGet(a, "Mesh")
+            local path = UE.pathOf(a)
+            if path and not falling[path] and UE.valid(mesh) and loose(mesh) then
+                falling[path], count = { at = 0, quiet = 0 }, count + 1
+                looseDirty = true
+            end
+        end
+    end
+end
+
+--- Host: "x,y,z" of everything loose now, where guests have it (the root,
+--- which follow() keeps on the mesh).
+local function looseLines()
+    local out = {}
+    for path in pairs(falling) do
+        local a = UE.findObject(path)
+        if UE.alive(a) and UE.TryGet(a, "bHidden") ~= true then
+            local at = nil
+            pcall(function() at = UE.vec(a:K2_GetActorLocation()) end)
+            if at and not (at.X == 0 and at.Y == 0 and at.Z == 0) then
+                out[#out + 1] = ("%.1f,%.1f,%.1f"):format(at.X, at.Y, at.Z)
+            end
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+--- Host: the list, in parts of LOOSE_PER_MSG, numbered so a guest applies
+--- only a whole one.
+local function sendLoose()
+    local lines = looseLines()
+    lz.seq = lz.seq % 1000 + 1
+    local parts = math.max(1, math.ceil(#lines / LOOSE_PER_MSG))
+    for k = 1, parts do
+        local fields = { s = tostring(lz.seq), k = tostring(k), of = tostring(parts) }
+        local n = 0
+        for i = (k - 1) * LOOSE_PER_MSG + 1, math.min(#lines, k * LOOSE_PER_MSG) do
+            n = n + 1
+            fields["e" .. n] = lines[i]
+        end
+        fields.n = tostring(n)
+        Chan.broadcast(LOOSE_MSG, fields)
+    end
+    lz.lastN = #lines
+    stats.looseSent = stats.looseSent + 1
+end
+
+--- Host: is there anything to do this tick? (Cheap: no engine calls but
+--- isReady's, and that only twice a second - the guard writes its record.)
+local function looseDue(now)
+    local scan = now >= lz.scanAt
+    local send = (looseDirty and now >= lz.sentAt + LOOSE_GAP) or (now >= lz.every and (count > 0 or lz.lastN > 0))
+    if not (scan or send) then return false end
+    if now < (lz.readyAt or 0) then return false end
+    if not Chan.isReady() then
+        lz.readyAt = now + 0.5
+        -- The first guest's join: their game needs a few seconds before a list means anything.
+        lz.scanAt = math.max(lz.scanAt, now + 5)
+        lz.every = math.max(lz.every, now + 5)
+        return false
+    end
+    return true
+end
+
+local function hostLoose(now)
+    if now >= lz.scanAt then
+        lz.scanAt = now + LOOSE_SCAN
+        scanLoose()
+    end
+    if (looseDirty and now >= lz.sentAt + LOOSE_GAP) or (now >= lz.every and (count > 0 or lz.lastN > 0)) then
+        looseDirty = false
+        lz.sentAt, lz.every = now, now + LOOSE_EVERY
+        sendLoose()
+    end
+end
+
+--- Guest: one whole list from the host. Its copies at those places solid;
+--- the ones made solid before that the host no longer lists, not solid.
+local function applyLoose(want)
+    local found, on, off = 0, 0, 0
+    local seen = {}
+    for _, a in ipairs(UE.findAll("PickupActor_C") or {}) do
+        local addr = nil
+        pcall(function() addr = a:GetAddress() end)
+        if addr then seen[addr] = true end
+        local x, y, z, held = nil, nil, nil, false
+        pcall(function()
+            local root = a.RootComponent
+            local par = root.AttachParent
+            if par ~= nil and par:IsValid() then held = true return end
+            local l = root.RelativeLocation
+            x, y, z = l.X, l.Y, l.Z
+        end)
+        local match = false
+        if x and not held then
+            for _, w in ipairs(want) do
+                if not w.done and math.abs(x - w.X) <= LOOSE_CM and math.abs(y - w.Y) <= LOOSE_CM
+                        and math.abs(z - w.Z) <= LOOSE_CM then
+                    w.done, match = true, true
+                    break
+                end
+            end
+        end
+        if match then
+            found = found + 1
+            local ok, solid = pcall(function() return a:GetActorEnableCollision() end)
+            if ok and solid ~= true and pcall(function() a:SetActorEnableCollision(true) end) then
+                on = on + 1
+                if addr then lz.enabled[addr] = true end
+            end
+        elseif addr and lz.enabled[addr] then
+            -- Picked up (held), or no longer loose on the host: as the game
+            -- has a thing that is not thrown.
+            if pcall(function() a:SetActorEnableCollision(false) end) then off = off + 1 end
+            lz.enabled[addr] = nil
+        end
+    end
+    -- Made solid by us and gone from this world since: forget.
+    for addr in pairs(lz.enabled) do
+        if not seen[addr] then lz.enabled[addr] = nil end
+    end
+    stats.loosePasses = stats.loosePasses + 1
+    stats.looseOn, stats.looseOff = stats.looseOn + on, stats.looseOff + off
+    if on > 0 and not lz.announced then
+        lz.announced = true
+        Log.info("thrown things: %d thing(s) lying loose on the host can be picked up here too", on)
+    end
+    Log.debug("thrown things: %d of %d loose place(s) found here, %d made solid, %d not any more", found, #want, on, off)
+end
+
+Thrown._looseOn = true       -- the dev bridge can turn it off (a before/after measurement)
+
+local function onLoose(fields)
+    if not UE.IsClient() or not Thrown._looseOn then return end
+    if cfg and cfg.SyncThrownThings == false then return end
+    local seq, k, of = tonumber(fields.s), tonumber(fields.k), tonumber(fields.of)
+    if not (seq and k and of and k >= 1 and k <= of and of <= 64) then return end
+    if lz.parts.seq ~= seq then lz.parts = { seq = seq, got = 0, of = of } end
+    local P = lz.parts
+    if P[k] then return end
+    local list = {}
+    for j = 1, tonumber(fields.n) or 0 do
+        local x, y, z = (fields["e" .. j] or ""):match("^([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)$")
+        if x then list[#list + 1] = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z), key = fields["e" .. j] } end
+    end
+    P[k], P.got = list, P.got + 1
+    if P.got < P.of then return end
+    local want, keys = {}, {}
+    for i = 1, P.of do
+        for _, w in ipairs(P[i]) do want[#want + 1] = w keys[#keys + 1] = w.key end
+    end
+    lz.parts = {}
+    -- The same list as last time, lately: nothing has changed here either
+    -- (a thing picked up changes the host's list).
+    local sig, now = table.concat(keys, "|"), os.clock()
+    if sig == lz.sig and now - lz.appliedAt < 30 then return end
+    lz.sig, lz.appliedAt = sig, now
+    Safety.guard("making what lies loose on the host solid here too (guest)", applyLoose, want)
+end
+
+Chan.on(LOOSE_MSG, function(f) Log.guard("loose things", onLoose, f) end)
+Thrown._onLoose, Thrown._looseLines, Thrown._scanLoose = onLoose, looseLines, scanLoose
+Thrown._stats = function() return stats end
+
 --- Host, every tick of a session.
 function Thrown.tick(now)
     if not UE.IsServer() or (cfg and cfg.SyncThrownThings == false) then return end
     hookAll(now)
+    if looseDue(now) then Safety.guard("telling guests what lies loose (host)", hostLoose, now) end
     if count <= 0 or now < nextFollow then return end
     nextFollow = now + EVERY
     Safety.guard(OP, follow, now)
 end
 
 function Thrown.report()
-    return { ("Thrown things: %d falling now, %d moves sent to guests"):format(math.max(count, 0), stats.followed) }
+    return { ("Thrown things: %d falling now, %d moves sent to guests; loose lists %d sent, %d applied (%d made solid, %d not)")
+        :format(math.max(count, 0), stats.followed, stats.looseSent, stats.loosePasses, stats.looseOn, stats.looseOff) }
 end
 
 function Thrown.reset()
     falling, count, nextFollow = {}, 0, 0
+    looseDirty = false
+    lz = { sentAt = 0, every = 0, scanAt = 0, lastN = 0, seq = 0,
+           parts = {}, enabled = {}, sig = nil, appliedAt = -1e9 }
 end
 
 function Thrown.init(config)

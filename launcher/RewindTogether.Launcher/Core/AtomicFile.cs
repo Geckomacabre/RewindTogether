@@ -18,13 +18,22 @@ public static class AtomicFile
     {
         string full = Path.GetFullPath(path);
         string dir = Path.GetDirectoryName(full)!;
-        Directory.CreateDirectory(dir);
         string tmp = full + ".tmp";
 
-        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        // Every failure comes out as an IOException. Windows reports a folder the player may not
+        // write to (a game under Program Files, a read-only file) as UnauthorizedAccessException,
+        // which the HOST/JOIN error handlers did not expect: a refused launch.json left the session
+        // half-started, with the Steam helper and its tunnel still running.
+        try
         {
+            Directory.CreateDirectory(dir);
+            using var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None);
             fs.Write(bytes, 0, bytes.Length);
             fs.Flush(flushToDisk: true);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new IOException($"Windows refused to write {full} ({ex.Message})", ex);
         }
 
         // The mod may have the target open for a moment (it reads, then deletes). On Windows a

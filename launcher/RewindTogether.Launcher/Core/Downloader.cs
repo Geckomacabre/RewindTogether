@@ -28,6 +28,16 @@ public sealed class HttpDownloader : IDownloader
 {
     private static readonly HttpClient Http = CreateClient();
 
+    /// <summary>
+    /// How long a server may take to answer a request (its response headers). The client has no
+    /// overall timeout because files are large, so without this a server that accepts the
+    /// connection and then says nothing would keep the busy overlay up forever.
+    /// </summary>
+    internal TimeSpan ResponseTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>How long one read of the body may stall before the download is given up.</summary>
+    internal TimeSpan StallTimeout { get; init; } = TimeSpan.FromSeconds(60);
+
     private static HttpClient CreateClient()
     {
         var c = new HttpClient(new SocketsHttpHandler
@@ -55,17 +65,37 @@ public sealed class HttpDownloader : IDownloader
         {
             if (uri.IsFile)
             {
-                await CopyWithProgress(File.OpenRead(uri.LocalPath), part, new FileInfo(uri.LocalPath).Length, progress, ct);
+                await CopyWithProgress(File.OpenRead(uri.LocalPath), part, new FileInfo(uri.LocalPath).Length, progress, StallTimeout, ct);
             }
             else if (uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
             {
-                using var resp = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (!resp.IsSuccessStatusCode)
-                    throw new DownloadException(
-                        $"The download server answered \"{(int)resp.StatusCode} {resp.ReasonPhrase}\" for {uri.Host}. " +
-                        "The file may have moved - try again later, or download it by hand and use \"Add mod from file\".");
-                long? total = resp.Content.Headers.ContentLength ?? expectedSize;
-                await CopyWithProgress(await resp.Content.ReadAsStreamAsync(ct), part, total, progress, ct);
+                HttpResponseMessage resp;
+                using (var answer = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    answer.CancelAfter(ResponseTimeout);
+                    try
+                    {
+                        resp = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, answer.Token);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        // Our own deadline, or SocketsHttpHandler's ConnectTimeout (which also
+                        // surfaces as a cancellation) - not the player pressing Cancel.
+                        throw new DownloadException(
+                            $"{uri.Host} did not answer. Check that you are online and that a firewall is not blocking the launcher, then try again.");
+                    }
+                }
+                using (resp)
+                {
+                    if (!resp.IsSuccessStatusCode)
+                        throw new DownloadException(
+                            $"The download server answered \"{(int)resp.StatusCode} {resp.ReasonPhrase}\" for {uri.Host}. " +
+                            ((int)resp.StatusCode == 429
+                                ? "It is limiting how often this PC may download - wait a while and try again."
+                                : "The file may have moved - try again later, or download it by hand and use \"Add mod from file\"."));
+                    long? total = resp.Content.Headers.ContentLength ?? expectedSize;
+                    await CopyWithProgress(await resp.Content.ReadAsStreamAsync(ct), part, total, progress, StallTimeout, ct);
+                }
             }
             else
             {
@@ -90,10 +120,22 @@ public sealed class HttpDownloader : IDownloader
 
             File.Move(part, destination, overwrite: true);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             TryDelete(part);
             throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            // Not asked for by the caller: a timeout inside HttpClient. Callers treat a bare
+            // cancellation as "the player cancelled" and would show nothing useful.
+            TryDelete(part);
+            throw new DownloadException($"The download from {uri.Host} timed out. Check your connection and try again.", ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            TryDelete(part);
+            throw new DownloadException($"The download could not be saved: {ex.Message}", ex);
         }
         catch (DownloadException)
         {
@@ -114,7 +156,7 @@ public sealed class HttpDownloader : IDownloader
     }
 
     private static async Task CopyWithProgress(Stream source, string destination, long? total,
-        IProgress<DownloadProgress>? progress, CancellationToken ct)
+        IProgress<DownloadProgress>? progress, TimeSpan stallTimeout, CancellationToken ct)
     {
         await using (source)
         await using (var dest = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
@@ -125,7 +167,7 @@ public sealed class HttpDownloader : IDownloader
             while (true)
             {
                 using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                readTimeout.CancelAfter(TimeSpan.FromSeconds(60));
+                readTimeout.CancelAfter(stallTimeout);
                 int n;
                 try
                 {

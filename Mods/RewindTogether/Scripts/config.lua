@@ -336,6 +336,17 @@ Config.GuestBuildPreview = true
 -- their mouse - not on the host's (talksync.lua). Missing counts as on.
 Config.GuestConversations = true
 
+-- Guest: at the till, your own game slides a bill or coin onto the counter
+-- the moment you click it and counts it on the drawer's display; the host's
+-- copy is swapped in unseen (tillmoney.lua). Off: only the host's copy, late.
+-- Missing counts as on.
+Config.GuestTillMoney = true
+
+-- Another player at a machine (the register, the catalogue, the computer)
+-- stands on the floor in front of it, not where the game parks their camera
+-- (bodies.lua, "At a machine"). Missing counts as on.
+Config.BodyAtMachines = true
+
 --------------------------------------------------------------------------
 -- Interaction forwarding
 --------------------------------------------------------------------------

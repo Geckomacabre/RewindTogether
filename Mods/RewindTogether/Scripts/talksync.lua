@@ -49,6 +49,8 @@ local TalkSync = {}
 local TALK_PATH  = "/Game/VideoStore/core/blueprint/talksystem/TalkSystem.TalkSystem_C"
 local BEGIN_FN   = TALK_PATH .. ":ReceiveBeginPlay"
 local END_FN     = TALK_PATH .. ":End Talk System"
+local GONE_FN    = TALK_PATH .. ":ReceiveDestroyed"
+local HUD_LIB    = "/Game/VideoStore/core/blueprint/function/UI_Player_Interface.Default__UI_Player_Interface_C"
 local TALK_UI    = "/Game/VideoStore/core/blueprint/talksystem/UI_Talk.UI_Talk_C"
 local ANSWER_UI  = "/Game/VideoStore/core/blueprint/talksystem/UI_Talk-Answer.UI_Talk-Answer_C"
 local ANSWER_FN  = ANSWER_UI .. ":Button Clicked Event"
@@ -168,17 +170,79 @@ local function hideWidget(talk)
     if shown then pcall(function() w:RemoveFromParent() end) end
 end
 
+--[[
+    THE HOST'S OWN CONTROLS. REPORTED (17 Nov 2026): "the host game is
+    frozen" - the host could not walk, the mouse pointer on screen, no dialog.
+    A talk switches "the player" to dialog controls when it begins (Set player
+    input in UI mode, @582: the pointer on, input to the dialog only, the
+    walking keys off) and back when it ends or is destroyed (Set Player In
+    Game Mode) - and "the player" is GetPlayerController(0) at that moment.
+    Inside a guest's replayed press that is the guest. But a customer answers
+    a click a moment later, from its own task: the talk is the guest's, and
+    player 0 is the host again. MEASURED: the host's controller with the
+    pointer on and no walking keys, no talk anywhere; the end, run inside the
+    guest's answer, had freed the guest instead.
+
+    So whenever a guest's talk has just begun, ended or gone outside that
+    guest's own replay, the host's controls are put back as they were at the
+    last tick - which also keeps a talk's end from pulling the host out of a
+    menu or off a machine.
+]]
+local hostWas = nil          -- { walking, cursor }: the host's own controls at the last tick
+local guestTalks = {}        -- talk path -> os.clock() until which it is known as a guest's
+
+local function noteHost()
+    local pc = UE.GetPlayerController()
+    if not UE.alive(pc) then return end
+    hostWas = { walking = UE.TryGet(pc, "Walking Mapping Context is Enable") == true,
+                cursor  = UE.TryGet(pc, "bShowMouseCursor") == true }
+end
+
+local function giveHostBack(why)
+    if Native.playingAs() ~= nil then return end      -- inside a guest's replay: player 0 was that guest
+    local pc = UE.GetPlayerController()
+    if not (hostWas and UE.alive(pc)) then return end
+    local walking = UE.TryGet(pc, "Walking Mapping Context is Enable") == true
+    local cursor  = UE.TryGet(pc, "bShowMouseCursor") == true
+    if walking == hostWas.walking and cursor == hostWas.cursor then return end
+    if walking ~= hostWas.walking then
+        pcall(function() pc["Toggle Normal walking Mapping Context"](pc, hostWas.walking) end)
+    end
+    UE.TrySet(pc, "bShowMouseCursor", hostWas.cursor)
+    local widgets = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    if UE.valid(widgets) then
+        if hostWas.cursor then
+            pcall(function() widgets:SetInputMode_GameAndUIEx(pc, nil, 0, false, false) end)
+        else
+            pcall(function() widgets:SetInputMode_GameOnly(pc, false) end)
+        end
+    end
+    if not hostWas.cursor then
+        -- The crosshair the talk hid (Toggle Cursor Visiblity(false), @816).
+        local hud = StaticFindObject(HUD_LIB)
+        if UE.valid(hud) then pcall(function() hud["Toggle Cursor Visiblity"](hud, true, pc) end) end
+    end
+    stats.hostBack = (stats.hostBack or 0) + 1
+    if stats.hostBack == 1 then
+        Log.info("conversation: a guest's talk had taken the host's controls (%s) - given back", why)
+    end
+    Log.debug("conversation: the host's controls put back (%s): walking %s, pointer %s",
+              why, tostring(hostWas.walking), tostring(hostWas.cursor))
+end
+
 local function onTalkBegin(ctx)
     if not UE.IsServer() or (cfg and cfg.GuestConversations == false) then return end
     local talk = paramValue(ctx)
     if not UE.valid(talk) then return end
     local pc = guestPlayerOf(talk) or adopt(talk)
     if not pc then return end
+    giveHostBack("it began")
     -- Before the next frame: the turn would be the host's camera, the
     -- dialog the host's screen.
     UE.TryCall(talk, "Force Stop LookAt")
     hideWidget(talk)
     local path, pcPath = UE.pathOf(talk), UE.pathOf(pc)
+    if path then guestTalks[path] = os.clock() + 600 end
     if path and pcPath then
         talks[path] = { pc = pcPath, sig = nil, at = -1e9 }
         stats.hidden = stats.hidden + 1
@@ -191,6 +255,17 @@ local function onTalkEnd(ctx)
     if not UE.IsServer() then return end
     local path = UE.pathOf(paramValue(ctx))
     if path and talks[path] then talks[path].ended = true end
+    if path and guestTalks[path] then giveHostBack("it ended") end
+end
+
+--- The talk actor going runs Set Player In Game Mode once more (@2318).
+local function onTalkGone(ctx)
+    if not UE.IsServer() then return end
+    local path = UE.pathOf(paramValue(ctx))
+    if path and guestTalks[path] then
+        giveHostBack("it was removed")
+        guestTalks[path] = nil
+    end
 end
 
 --- What the hidden widget shows, as sent: the line, the name, the answers.
@@ -233,10 +308,15 @@ end
 
 function TalkSync.tickHost(now)
     if not UE.IsServer() then return end
+    noteHost()
     if now >= nextHook then
         nextHook = now + 5
         hookOnce(BEGIN_FN, onTalkBegin)
         hookOnce(END_FN, onTalkEnd)
+        hookOnce(GONE_FN, onTalkGone)
+        for path, untilT in pairs(guestTalks) do
+            if os.clock() > untilT then guestTalks[path] = nil end
+        end
     end
     if next(talks) == nil or now < nextHost then return end
     nextHost = now + HOST_EVERY
@@ -448,6 +528,13 @@ end
 --------------------------------------------------------------------------
 
 function TalkSync.stats() return stats end
+
+-- Tests: the host's controls as of now, and a talk forgotten.
+TalkSync._noteHost = noteHost
+function TalkSync._drop(talk)
+    local path = UE.pathOf(talk)
+    if path then talks[path], guestTalks[path] = nil, nil end
+end
 
 --- Tests: pretend the host last spoke this many seconds ago.
 function TalkSync._ageGuest(seconds) guest.heardAt = os.clock() - seconds end

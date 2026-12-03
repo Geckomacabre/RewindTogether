@@ -115,6 +115,9 @@ local ACTIONS = {
     -- And the guest's own repair desk has mended the tape in its hand
     -- (repairs.lua); numbered in Pitch.
     [24] = { label = "a repair finished", special = "repairDone" },
+    -- Not a key: the mouse wheel through the stack of tapes in hand
+    -- (carrysync.lua). Yaw carries how many turns so far.
+    [25] = { label = "scroll the stack (mouse wheel)", special = "scrollStack" },
 }
 
 -- Machines whose clicks stay on the guest's screen although they are worked
@@ -124,6 +127,9 @@ local LOCAL_PLAY = { PopcornMachine_C = true, SlushMachine_C = true, CottonCandy
 
 local cfg = nil
 local stats = { sent = 0, replayed = 0, failed = 0, redirected = 0, toolFixes = 0 }
+-- A skin chosen and the turn of a carried piece of furniture are the newest
+-- value of something: an older one heard late is dropped (rpcchan.lua).
+Chan.newestOnly(8, 10)
 local announced = false
 local warnedNoNative = false
 local lastLocalPress = -1e9   -- guest: when this player last pressed one of ours
@@ -220,9 +226,19 @@ local function openSkinPicker()
     end
 end
 
-local function onPress(code)
+-- A press the game's own input event has sent already (onOwnEvent, below):
+-- the key poll finds the same press a frame or two later.
+local hookSent = {}          -- action code -> os.clock() it was sent at
+local HOOK_COVERS = 0.25     -- s
+
+local function onPress(code, fromEvent)
     if not UE.IsClient() then return end
     if cfg and cfg.ForwardGuestInteractions == false then return end
+    if not fromEvent and hookSent[code] and (os.clock() - hookSent[code]) < HOOK_COVERS then
+        hookSent[code] = nil                              -- one polled edge per press
+        if code == 1 then openSkinPicker() end
+        return
+    end
     -- A conversation is up (talksync.lua): the mouse is answering it.
     if TalkSync.guestTalking() then return end
     -- Sitting at a machine (the computer, the catalogue...): the mouse is
@@ -249,22 +265,131 @@ local function onPress(code)
     if (code == 1 or code == 2) and GuestInput._screenMachine(UE.TryGet(UE.GetPawn(), "ref Object Look At")) then
         return
     end
-    local cm = UE.TryGet(pc, "PlayerCameraManager")
-    if not UE.valid(cm) then return end
+    -- Where it was aimed from. With the game's own event: the pawn's Camera
+    -- component, which is what its trace starts at (Trace from Camera for
+    -- Interaction). From the key poll, a frame or two later: the view by now.
     local loc, rot = nil, nil
-    pcall(function()
-        loc = UE.vec(cm:GetCameraLocation())
-        rot = UE.rot(cm:GetCameraRotation())
-    end)
+    if fromEvent then
+        local cam = UE.TryGet(UE.GetPawn(), "Camera")
+        if UE.valid(cam) then
+            pcall(function()
+                loc = UE.vec(cam:K2_GetComponentLocation())
+                rot = UE.rot(cam:K2_GetComponentRotation())
+            end)
+        end
+    end
+    if not (loc and rot) then
+        local cm = UE.TryGet(pc, "PlayerCameraManager")
+        if not UE.valid(cm) then return end
+        pcall(function()
+            loc = UE.vec(cm:GetCameraLocation())
+            rot = UE.rot(cm:GetCameraRotation())
+        end)
+    end
     if not (loc and rot) then return end
     lastLocalPress = os.clock()
     -- carrysync.lua waits for the host's answer to this before correcting hands.
     require("carrysync").pressed()
     if Chan.sendAction(code, loc, rot) > 0 then
         stats.sent = stats.sent + 1
+        if code == 1 or code == 2 then require("carrysync").sent(Chan.lastActionSeq()) end
         Log.debug("sent %s to the host", ACTIONS[code].label)
     end
+    if fromEvent then
+        -- The skin picker opens from the poll's turn (it calls back into the
+        -- pawn's Blueprint, which is still inside this very event).
+        hookSent[code] = os.clock()
+        stats.fromEvent = (stats.fromEvent or 0) + 1
+        return
+    end
+    stats.fromPoll = (stats.fromPoll or 0) + 1
     if code == 1 then openSkinPicker() end
+end
+
+--[[
+    THE CLICK ITSELF. Keys are polled (input.lua), 30 times a second at best,
+    and the poll finds a press a frame or two after the game has acted on it.
+    So the view sent to the host was the view by then - a guest who clicks
+    while still turning was replayed a little further round, and shelf slots
+    are 18 cm apart - and a click shorter than the gap between two polls (a
+    gap as long as the longest frame in it) was never sent at all: the guest's
+    own game took the tape, the host never heard of it, and a second later the
+    tape was put back (carrysync.lua).
+
+    The game's own input events are Blueprint functions, and a hook on one
+    runs on the game thread, with the press. Each press is sent from there,
+    aimed from the pawn's Camera as it stood for the game's own trace. The
+    key poll stays for what has no event of the pawn's (Space at the till) and
+    for wherever these hooks cannot be made, and skips a press already sent.
+]]
+local EVENT_CLASS = "/Game/VideoStore/core/pawn/Player_Character.Player_Character_C:"
+local EVENT_OP    = "taking a guest's presses from the game's own input events (guest)"
+local eventHooked, nextEventHook = {}, 0
+
+--[[
+    ONE PRESS, ONE SEND. MEASURED (17 Nov 2026, the first real mouse on this
+    hook): the game fires these "Started" events on every frame the button is
+    down - 10 to 16 times for one click of about 100 ms - and its own handlers
+    cope with that. Sent each time, one click reached the host as two to four
+    presses 40 ms apart (rpcchan merges closer ones): the first put a tape on
+    the counter, the next ones went on to whatever was under the aim by then
+    - they shut a paying customer's cash drawer before any change was counted.
+
+    So a firing is a press only when the frame before it had none: frames are
+    counted by the engine (GetFrameCount), and a button let go and pressed
+    again misses at least one. Without the counter, by time.
+]]
+local fired = {}             -- action code -> { frame, at } of its event's last firing
+local SAME_PRESS_S = 0.06    -- s between firings of one press, when frames cannot be counted
+
+local SAME_FRAME_S = 0.002  -- s: firings this close are the same frame's (its three sibling events)
+
+local function newPress(code)
+    local now = os.clock()
+    local last = fired[code]
+    -- A button's three events fire one after another in the same frame: the
+    -- second and third cost a clock read and nothing of the engine's. (Not a
+    -- longer wait than that: a press is told from a held button by FRAMES, and
+    -- a frame that takes long while a button is down must stay the same press.)
+    if last and now - last.at <= SAME_FRAME_S then return false end
+    local frame = nil
+    local ksl = UE.GetKismetSystemLibrary()
+    if UE.valid(ksl) then pcall(function() frame = tonumber(ksl:GetFrameCount()) end) end
+    fired[code] = { frame = frame, at = now }
+    if not last then return true end
+    if frame and last.frame then return frame - last.frame > 1 end
+    return now - last.at > SAME_PRESS_S
+end
+
+local function onOwnEvent(code, ctx)
+    if not newPress(code) then return end
+    if not UE.IsClient() then return end
+    local pawn = nil
+    pcall(function() pawn = ctx:get() end)
+    if not (UE.valid(pawn) and UE.sameObject(pawn, UE.GetPawn())) then return end
+    onPress(code, true)
+end
+
+local function hookEvents()
+    for code, a in pairs(ACTIONS) do
+        if a.event then
+            local path = EVENT_CLASS .. a.event
+            local f = StaticFindObject(path)
+            local addr = nil
+            if UE.valid(f) then pcall(function() addr = f:GetAddress() end) end
+            if addr and eventHooked[path] ~= addr then
+                local ok = pcall(function()
+                    RegisterHook(path, function(ctx)
+                        Log.guard("a guest's press (the game's own event)", onOwnEvent, code, ctx)
+                    end)
+                end)
+                if ok then
+                    eventHooked[path] = addr
+                    Log.debug("guest actions: %s taken from the game's own input event", a.label)
+                end
+            end
+        end
+    end
 end
 
 --- Bind the game's own keys. Polled on the game thread (input.lua); the
@@ -811,6 +936,12 @@ GuestInput._screenMachine = screenMachine      -- onPress, above
     checked against the host's hands. For the length of a guest's press the
     zones near it note that guest, as they would have noted a player who was
     player 0; then they get the host back.
+
+    THE HOST back, whoever had it before. MEASURED (17 Nov 2026): a request a
+    GUEST said yes to is made inside that guest's replayed answer, so the
+    zone noted the guest for good - the host's own click with the right tape
+    was then checked against the guest's hands. After every replayed press
+    and every replayed answer, each zone notes the host's own pawn again.
 ]]
 local ZONE_CLASS = "Request-QuestZone_C"
 local ZONE_PATH  = "/Game/VideoStore/asset/character/questgiver/Request-QuestZone.Request-QuestZone_C"
@@ -829,7 +960,7 @@ function GuestInput._lendZones(pawn)
         if UE.alive(z) then pcall(function() v = UE.vec(z:K2_GetActorLocation()) end) end
         if v and (v.X - at.X) ^ 2 + (v.Y - at.Y) ^ 2 <= ZONE_NEAR * ZONE_NEAR then
             local was = UE.TryGet(z, "ref Player Character")
-            if not UE.sameObject(was, pawn) and UE.TrySet(z, "ref Player Character", pawn) then
+            if UE.sameObject(was, pawn) or UE.TrySet(z, "ref Player Character", pawn) then
                 lent = lent or {}
                 lent[#lent + 1] = { zone = z, was = UE.valid(was) and was or nil, pawn = pawn }
             end
@@ -840,12 +971,94 @@ function GuestInput._lendZones(pawn)
 end
 
 function GuestInput._returnZones(lent)
+    -- Outside the replay: player 0 is the host again.
+    local host = UE.GetPawn()
     for _, l in ipairs(lent or {}) do
         if UE.alive(l.zone) and UE.sameObject(UE.TryGet(l.zone, "ref Player Character"), l.pawn) then
-            UE.TrySet(l.zone, "ref Player Character", l.was)
+            UE.TrySet(l.zone, "ref Player Character", UE.valid(host) and host or l.was)
         end
     end
 end
+
+--- Every request zone notes the host's own pawn (after a guest's replayed
+--- answer, which is where a request that guest said yes to is made).
+function GuestInput._zonesToHost()
+    local host = UE.GetPawn()
+    if not UE.valid(host) then return 0 end
+    UE.knowClass(ZONE_CLASS, ZONE_PATH)
+    local n = 0
+    for _, z in ipairs(UE.findAll(ZONE_CLASS) or {}) do
+        if UE.alive(z) and not UE.sameObject(UE.TryGet(z, "ref Player Character"), host)
+           and UE.TrySet(z, "ref Player Character", host) then
+            n = n + 1
+        end
+    end
+    if n > 0 then stats.zonesToHost = (stats.zonesToHost or 0) + n end
+    return n
+end
+
+--[[
+    WHAT A CLICK WITH SOMETHING IN HAND CAME TO, ON THE HOST. A guest cannot
+    see a request's zone (it is the host's alone), so "I clicked the customer
+    and nothing happened" has to be read off the host: what the replayed click
+    looked at, and what each request near it made of it - its count of wrong
+    tries before and after, and whether it took the thing. The last few are
+    kept (F6 on the host shows the newest), as text and numbers only.
+]]
+local handClicks = {}
+local HAND_CLICKS_KEPT = 16
+
+local function shortName(o)
+    local n = nil
+    if UE.valid(o) then pcall(function() n = o:GetFName():ToString() end) end
+    return n
+end
+
+local function zoneStates(lent)
+    local out = {}
+    for i, l in ipairs(lent or {}) do
+        local z = l.zone
+        if UE.alive(z) then
+            local col = nil
+            local cz = UE.TryGet(z, "Collision Zone")
+            if UE.valid(cz) then pcall(function() col = tonumber(cz:GetCollisionEnabled()) end) end
+            out[i] = { name = shortName(z), tries = tonumber(UE.TryGet(z, "Number of tries")),
+                       took = shortName(UE.TryGet(z, "ref Object Hold")),
+                       giver = shortName(UE.TryGet(z, "ref AI quest giver")), col = col }
+        else
+            out[i] = { gone = true }
+        end
+    end
+    return out
+end
+
+local function noteHandClick(rec)
+    handClicks[#handClicks + 1] = rec
+    if #handClicks > HAND_CLICKS_KEPT then table.remove(handClicks, 1) end
+    local parts = {}
+    for i, b in ipairs(rec.before or {}) do
+        local a = rec.after and rec.after[i] or {}
+        parts[#parts + 1] = ("%s of %s: tries %s>%s, took %s"):format(tostring(b.name), tostring(b.giver),
+            tostring(b.tries), a.gone and "gone" or tostring(a.tries), a.gone and "?" or tostring(a.took))
+    end
+    rec.line = ("%s with %s in hand looked at %s (%s); after: %s in hand; request(s): %s"):format(
+        rec.label, tostring(rec.held), tostring(rec.look), tostring(rec.comp), tostring(rec.heldAfter),
+        #parts > 0 and table.concat(parts, "; ") or "none near")
+    Log.debug("replayed %s", rec.line)
+end
+
+function GuestInput._handClicks() return handClicks end
+--- Every replayed click (with or without something in hand): when, which
+--- button, what the host's replay looked at - numbers and names only. Kept
+--- for the dev bridge, to put a guest's click beside what the host made of
+--- it (a click at the till on a customer's cash, 3 Dec 2026).
+local CLICKS_KEPT = 40
+local allClicks = {}
+local function noteClick(code, look)
+    allClicks[#allClicks + 1] = { at = os.clock(), code = code, look = look or "-" }
+    if #allClicks > CLICKS_KEPT then table.remove(allClicks, 1) end
+end
+function GuestInput._clicks() return allClicks end
 
 local function replay(pc, code, loc, rot)
     local action = ACTIONS[code]
@@ -871,6 +1084,8 @@ local function replay(pc, code, loc, rot)
         local r = UE.rot(rot)
         if r and TalkSync.answer(pc, math.floor(r.Pitch + 0.5), asGuest) then
             stats.replayed = stats.replayed + 1
+            -- "Sure!" makes the request, with this guest noted as its player.
+            GuestInput._zonesToHost()
         end
         return
     end
@@ -888,6 +1103,7 @@ local function replay(pc, code, loc, rot)
     if action.special == "staffBook" then return require("staffbook").onGuest(pc, pawn, loc, rot) end
     if action.special == "calendarClaim" then return require("calendar").onGuest(pc, pawn, loc, rot) end
     if action.special == "repairDone" then return require("repairs").onGuest(pc, pawn, loc, rot) end
+    if action.special == "scrollStack" then return require("carrysync").onGuestScroll(pc, pawn, rot, asGuest) end
     if dayIsOver() then
         Log.debug("ignored a guest's %s: the day is over on the host", action.label)
         return
@@ -936,11 +1152,19 @@ local function replay(pc, code, loc, rot)
     end
     pcall(function() pc:SetControlRotation(rot) end)
 
-    local skipped = nil
+    local skipped, lookedAt, lookedComp = nil, nil, nil
     local lent = GuestInput._lendZones(pawn)
+    -- A click with something in hand: noted, with the requests near it.
+    local held = (code == 1 or code == 2) and shortName(UE.TryGet(pawn, "Object Hold")) or nil
+    local zonesBefore = held and zoneStates(lent) or nil
     local ok, swaps, err = asGuest(pc, function()
         pawn["Look At Test"](pawn)
         local at = UE.TryGet(pawn, "ref Object Look At")
+        lookedAt = UE.alive(at) and UE.ClassNameOf(at) or nil
+        if held then
+            local comp = UE.TryGet(pawn, "ref Componant Look At")
+            lookedComp = UE.valid(comp) and UE.ClassNameOf(comp) or nil
+        end
         if (code == 1 or code == 2) and screenMachine(at) then
             skipped = UE.ClassNameOf(at)
             pcall(function() pawn["Trace from Camera Stop looking At"](pawn, true, true) end)
@@ -954,6 +1178,12 @@ local function replay(pc, code, loc, rot)
         -- was looking at.
         pcall(function() pawn["Trace from Camera Stop looking At"](pawn, true, true) end)
     end)
+    if code == 1 or code == 2 then noteClick(code, skipped and ("screen " .. skipped) or lookedAt) end
+    if held then
+        noteHandClick({ at = os.clock(), label = action.label, held = held, look = lookedAt, comp = lookedComp,
+                        heldAfter = shortName(UE.TryGet(pawn, "Object Hold")),
+                        before = zonesBefore, after = zoneStates(lent), ok = ok })
+    end
     GuestInput._returnZones(lent)
 
     if skipped then
@@ -976,7 +1206,12 @@ local function replay(pc, code, loc, rot)
                 Log.info("till: %s is ringing up customers", UE.PlayerNameOf(pc) or "a guest")
             end
         elseif machine and UE.TryGet(pawn, "Current Tool in hand") == 0
-               and aimsAtTill(machine, loc, aim) then
+               and aimsAtTill(machine, loc, aim)
+               -- Not a click on somebody standing there, or on what they
+               -- asked for. MEASURED (17 Nov 2026): a guest's click on a
+               -- customer at the counter began the talk AND put the guest on
+               -- the register, which its own game was not on.
+               and not (lookedAt and (lookedAt:find("^AI_") or lookedAt:find("^Request%-QuestZone"))) then
             enterTill(pc, machine)
         end
     end
@@ -1076,8 +1311,52 @@ function sendDrawer(now)
     if Chan.broadcast("till", fields) > 0 then drawerSent, drawerSentAt = sig, now end
 end
 
+local heldDrawer = nil       -- the host's last word, waiting out a click of this guest's own
+
+--[[
+    WHAT THE HOST'S DRAWER DOES BESIDES MOVING. REPORTED (live, 3 Dec 2026):
+    "no audio there" at the till. MEASURED (both games recorded): a guest's
+    click on a $5 in the open drawer ran on the host and never in the guest's
+    own game - tillmoney's own slide never ran (0 slides). The host's drawer
+    opens with CheckOut "Toggle CheckOut Money" (bp @8252), whose timeline
+    end makes every bill and coin clickable ("Toggle CheckOut machine to be
+    interactable", @15/@383: "can be Interact with" on each of "Array Money
+    Base ref") and shows their value labels; and which plays the drawer's own
+    Audio_Drawer-Open / Audio_Drawer-Close (@8519). The guest moved its drawer
+    only. Now, when the host's drawer opens or shuts, the guest's bills and
+    coins are made clickable (or not) and their labels shown, and the
+    drawer's own sound plays - once, from the guest's own drawer. Not the
+    whole function: its timeline would hand this game's controller the
+    drawer's input (Toggle Control Input for Checkout), and Space is the
+    host's to hear (closeDrawer).
+]]
+local drawerStats = { opened = 0, shut = 0, sounds = 0 }
+local function drawerOpened(co, open)
+    local arr = UE.TryGet(co, "Array Money Base ref")
+    if arr ~= nil then
+        pcall(function()
+            arr:ForEach(function(_, e)
+                local m = nil
+                pcall(function() m = e:get() end)
+                if UE.valid(m) then UE.TrySet(m, "can be Interact with", open) end
+            end)
+        end)
+    end
+    UE.TryCall(co, "Toggle Widge 3D Text Visiblity", open)
+    local audio = UE.TryGet(co, open and "Audio_Drawer-Open" or "Audio_Drawer-Close")
+    if UE.valid(audio) and pcall(function() audio:Play(0.0) end) then drawerStats.sounds = drawerStats.sounds + 1 end
+    if open then drawerStats.opened = drawerStats.opened + 1 else drawerStats.shut = drawerStats.shut + 1 end
+end
+function GuestInput._drawerStats() return drawerStats end
+
 local function onDrawer(fields)
     if not UE.IsClient() then return end
+    -- Right after this guest's own click on a bill (tillmoney.lua has already
+    -- counted it here): an answer the host sent before that click got there
+    -- would flick the display back. It waits a moment; tickGuest applies the
+    -- latest one then.
+    if require("tillmoney").holding() then heldDrawer = fields return end
+    heldDrawer = nil
     local co = UE.findFirst("CheckOut_C")
     if not UE.alive(co) then return end
     local open = fields.o == "1"
@@ -1089,6 +1368,7 @@ local function onDrawer(fields)
             end)
         end
         UE.TrySet(co, "Checkout Draw is open", open)
+        drawerOpened(co, open)
     end
     for k, prop in pairs(DRAWER_FIELDS) do
         local v = tonumber(fields[k])
@@ -1845,7 +2125,18 @@ function GuestInput.tickGuest()
     Log.guard("machines (guest)", require("machines").tickGuest, os.clock())
     Log.guard("concessions (guest)", require("concessions").tickGuest, os.clock())
 
+    if heldDrawer and not require("tillmoney").holding() then
+        local fields = heldDrawer
+        heldDrawer = nil
+        Log.guard("cash drawer (held)", onDrawer, fields)
+    end
     hookSkinPicker(os.clock())
+    -- Presses, from the game's own input events (above); again after a map
+    -- load, when the class - and its functions - are new objects.
+    if os.clock() >= nextEventHook then
+        nextEventHook = os.clock() + 5
+        require("safety").guard(EVENT_OP, hookEvents)
+    end
     if #picked > 0 then
         local batch = picked
         picked = {}
@@ -1865,6 +2156,8 @@ GuestInput.asGuest, GuestInput.settleGlide, GuestInput.clearHostHints = asGuest,
 
 -- For the dev bridge only: a press exactly as the key poll makes it.
 GuestInput._onPress = onPress
+GuestInput._hookEvents = hookEvents
+GuestInput._forgetPresses = function() fired, hookSent = {}, {} end
 GuestInput._tillBurst = function() tillBurstUntil = os.clock() + TILL_BURST end
 
 function GuestInput.reset()
@@ -1888,8 +2181,13 @@ end
 
 function GuestInput.init(config)
     cfg = config
-    Chan.onAction(function(pc, code, loc, rot)
+    Chan.onAction(function(pc, code, loc, rot, seq)
         Log.guard("guest action", replay, pc, code, loc, rot)
+        -- What the guest now has in hand and stacked, as the answer to that
+        -- press (carrysync.lua: the guest's game is put right at once).
+        if seq and (code == 1 or code == 2 or code == 25) then
+            Log.guard("carrying: the answer to a guest's press", require("carrysync").answer, pc, seq)
+        end
         -- The same tick's sendDrawer / sendBill (tickHost runs after the pump)
         -- already see what the press did.
         if tillUser then tillBurstUntil = os.clock() + TILL_BURST end

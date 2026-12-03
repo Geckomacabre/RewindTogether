@@ -66,6 +66,10 @@ local Machines = {}
 local ACTION_SIT     = 14
 local ACTION_RELEASE = 15
 local ACTION_DRAG    = 16
+-- Where a guest sits and where its drag is: the newest word counts. A drag
+-- sample heard after the release that ended the drag is not replayed.
+Chan.newestOnly(ACTION_SIT, ACTION_RELEASE)
+Chan.stream(ACTION_DRAG)
 local MACHINE = "MachineActor_C"
 local CURSOR  = "Cursor-Movement_Distance_C"
 
@@ -74,7 +78,12 @@ local WALKED_AWAY  = 500.0   -- cm: a seated guest's pawn this far from its mach
 local CURSOR_REACH = 400.0   -- cm: a cursor this near a guest's machine works for it
 local SIT_EVERY    = 3.0     -- guest: say so again while seated
 local SIT_TIMEOUT  = 10.0    -- host: a seated guest not heard from for this long has got up
-local DRAG_EVERY   = 0.1     -- guest: the camera, while the button is held
+-- Guest: the camera, while the button is held. REPORTED (18 Nov 2026): "the
+-- return desk is laggy". At 0.1 s the host's cursor - which the game runs
+-- every frame - heard the guest's hand ten times a second, and the parts it
+-- moves came back five times a second (mirror.lua): a door dragged shut moved
+-- in steps. Now once per pass of the fast pump (33 ms), each sample sent once.
+local DRAG_EVERY   = 0.03
 
 -- The base class's glides (MachineActor_C), in and out.
 local GLIDE_IN_TL   = "Timeline Moving player to the SlushMachine"
@@ -83,7 +92,7 @@ local GLIDE_OUT_TL  = "Timeline Moving player out of SlushMachine"
 local GLIDE_OUT_END = "Timeline Moving player out of SlushMachine__FinishedFunc"
 
 local stats = { seated = 0, upAgain = 0, freed = 0, handedOver = 0, pressed = 0, dragged = 0, released = 0,
-                refused = 0 }
+                refused = 0, givenBack = 0, boosted = 0 }
 
 --------------------------------------------------------------------------
 -- Shared
@@ -196,6 +205,98 @@ local function aimed(pc, pawn, loc, rot, fn)
     return ok
 end
 
+--[[
+    WHOSE CURSOR. MEASURED (18 Nov 2026, two copies): a guest sat down at the
+    return desk and the host handed it the POPCORN machine's cursor - 3.3 m
+    away, inside the 4 m this went by - and nothing ever handed a cursor
+    back. That machine's drag then listened to a guest who was not at it. A
+    cursor is its machine's when that machine is the nearest one to it (the
+    rewinder's: 45 cm from the return desk; the popcorn machine's: 83 cm from
+    the popcorn machine), and a guest who gets up gives back what it was
+    given: a machine that keeps its cursor for good is the host's to work
+    next as likely as anybody's.
+]]
+local machinePlaces, machinePlacesAt = nil, -1e9
+
+--- Where every machine stands (they move only when the store is rebuilt):
+--- read at most every ten seconds.
+local function allMachinePlaces(now)
+    if machinePlaces and (now - machinePlacesAt) < 10 then return machinePlaces end
+    local out = {}
+    for _, m in ipairs(UE.findAll(MACHINE) or {}) do
+        local at, name = UE.alive(m) and placeOf(m) or nil, fullName(m)
+        if at and name then out[#out + 1] = { name = name, at = at } end
+    end
+    machinePlaces, machinePlacesAt = out, now
+    return out
+end
+
+--- Is the machine named `name` the nearest machine to this place?
+local function nearestMachineIs(at, name, now)
+    local best, bd = nil, math.huge
+    for _, m in ipairs(allMachinePlaces(now)) do
+        local d = distance(at, m.at)
+        if d < bd then best, bd = m.name, d end
+    end
+    return best == name
+end
+
+--- A guest's cursors at the machine it leaves, back to the host's player.
+local function giveBack(pc, pawn, s)
+    for _, c in ipairs(cursorsOf(pawn)) do
+        local at = placeOf(c)
+        if at and distance(at, s.at) < CURSOR_REACH then
+            -- Nothing a cursor lacks may stop the guest getting up.
+            local off = pcall(function()
+                require("guestinput").asGuest(pc, function() c["Toggle Input"](c, false) end)
+            end)
+            if off and pcall(function() c["Toggle Input"](c, true) end) then   -- outside a guest's window: player 0 is the host
+                stats.givenBack = (stats.givenBack or 0) + 1
+            end
+        end
+    end
+end
+
+--[[
+    A GUEST WHO LEFT WHILE SEATED. getUp() above gives a guest's cursors back
+    as the guest - but a guest who leaves the game (quits, crashes, loses the
+    connection) has no controller and no pawn left to do it as, and the
+    machine used to be freed with the cursors still the departed guest's: its
+    "ref As Player Character" a pawn that is gone, its input on a controller
+    that is gone, and, if the guest left in the middle of a drag (the
+    rewinder's door half shut), the drag still running. The host could not
+    drag at that machine again. (Found by reading the code, 2 Dec 2026; not
+    seen in the game.)
+
+    So a cursor of that machine (the nearest machine to it, as for handOver)
+    whose player is that guest's pawn, or no live pawn at all, ends its drag
+    the way the game's own Force End of Main Trigger does - the trace ended
+    as cancelled, the click box solid again; not the HUD part, which would
+    change the HOST's crosshair - and then takes the host's player again
+    (Toggle Input(true) outside a guest's window: player 0 is the host, the
+    same as the cursor's own BeginPlay does).
+]]
+local function giveBackLeft(s)
+    local now = os.clock()
+    for _, c in ipairs(UE.findAll(CURSOR) or {}) do
+        if UE.alive(c) then
+            local who = UE.TryGet(c, "ref As Player Character")
+            local theirs = not UE.alive(who) or (s.pawn ~= nil and fullName(who) == s.pawn)
+            local at = theirs and placeOf(c) or nil
+            if at and distance(at, s.at) < CURSOR_REACH and nearestMachineIs(at, s.machine, now) then
+                if UE.TryGet(c, "Started Testing") == true then
+                    pcall(function() c["End Trace distance Fct"](c, false) end)
+                    local box = UE.TryGet(c, "Initial-Collision")
+                    if UE.valid(box) then pcall(function() box:SetCollisionEnabled(3) end) end
+                end
+                if pcall(function() c["Toggle Input"](c, true) end) then
+                    stats.givenBack = (stats.givenBack or 0) + 1
+                end
+            end
+        end
+    end
+end
+
 local function endDrags(pc, pawn)
     local cursors = cursorsOf(pawn)
     if #cursors == 0 then return end
@@ -215,7 +316,10 @@ local function getUp(pc, why)
     if not m or UE.TryGet(m, "In Machine Mode") ~= true then return end
     local G = require("guestinput")
     local pawn = UE.TryGet(pc, "Pawn")
-    if UE.alive(pawn) then endDrags(pc, pawn) end
+    if UE.alive(pawn) then
+        endDrags(pc, pawn)
+        giveBack(pc, pawn, s)
+    end
     -- Toggle Machine(false) waits for a glide that never ran on the host.
     UE.TrySet(m, "Player is currently moving", false)
     G.asGuest(pc, function() m["Toggle Machine"](m, false) end)
@@ -283,6 +387,8 @@ function Machines.onGuest(pc, pawn, what, loc, rot)
     seated[key].heard = os.clock()
     local cursors = cursorsOf(pawn)
     if #cursors == 0 then return end
+    -- What the drag moves goes back to the guests as it moves (mirror.lua).
+    require("mirror").poke()
     if what == "drag" then
         aimed(pc, pawn, loc, rot, function()
             for _, c in ipairs(cursors) do
@@ -317,6 +423,7 @@ function Machines.pressed(pc, pawn)
         end)
         stats.pressed = stats.pressed + 1
     end
+    require("mirror").poke()
 end
 
 --- A machine the host's own player sits at (not one of the guests').
@@ -345,7 +452,7 @@ local function handOver(pc, pawn, s)
             if UE.valid(who) and fullName(who) == hostName then
                 local at = placeOf(c)
                 local d = distance(at, s.at)
-                if d < CURSOR_REACH then
+                if d < CURSOR_REACH and nearestMachineIs(at, s.machine, os.clock()) then
                     mine = mine or hostMachines()
                     local nearer = false
                     for _, h in ipairs(mine) do if distance(at, h) < d then nearer = true end end
@@ -361,8 +468,193 @@ local function handOver(pc, pawn, s)
     end
 end
 
+--[[
+    THE TAPES IN PLAY AT THE RETURN DESK, SENT OFTENER. REPORTED (18 Nov 2026):
+    "the return desk is laggy". The host sends a prop's place ten times a
+    second (Config.PropNetUpdateFrequency: enough for a tape on a shelf), and
+    a guest's copy takes each one as it comes - so a tape gliding from the
+    tray to the scanner, or from the scanner to the hand, crossed the desk in
+    ten steps a second on a guest's screen. While a guest sits at the return
+    desk, the tapes in the drop box's trays and on its scanner (the ones
+    about to glide) are sent sixty times a second; when nobody sits there
+    they go back to what they were. A handful of reads twice a second: the
+    trays and the scanner name their tapes.
+]]
+local BOOST_HZ, BOOST_MIN = 60, 30
+local BOOST_EVERY = 0.5
+local boosted, boostNext = {}, 0          -- tape path -> { hz, min } it had
+Machines._boost = true                    -- tests and the dev bridge can turn it off
+
+local function boost(t)
+    if not UE.alive(t) then return end
+    local hz = tonumber(UE.TryGet(t, "NetUpdateFrequency"))
+    if not hz or hz >= BOOST_HZ then return end
+    local path = UE.pathOf(t)
+    if not path then return end
+    boosted[path] = boosted[path] or { hz = hz, min = tonumber(UE.TryGet(t, "MinNetUpdateFrequency")) or 2 }
+    UE.TrySet(t, "NetUpdateFrequency", BOOST_HZ)
+    UE.TrySet(t, "MinNetUpdateFrequency", BOOST_MIN)
+    pcall(function() t:ForceNetUpdate() end)
+    stats.boosted = (stats.boosted or 0) + 1
+end
+
+local function boostDesk()
+    local db = UE.findFirst("DropBox_C")
+    local trays = UE.valid(db) and UE.TryGet(db, "All Selve Containers") or nil
+    if trays then
+        pcall(function()
+            trays:ForEach(function(_, e)
+                local c = nil
+                pcall(function() c = e:get() end)
+                if UE.valid(c) then boost(UE.TryGet(c, "Object owning of this container")) end
+            end)
+        end)
+    end
+    local sc = UE.findFirst("Scanner_Dropbox_C")
+    if UE.valid(sc) then
+        boost(UE.TryGet(sc, "Product Currently Scanning"))
+        boost(UE.TryGet(sc, "Spawned Video Tape Full Detail"))
+    end
+end
+
+local function unboost()
+    for path, was in pairs(boosted) do
+        local t = UE.findObject(path)
+        if UE.alive(t) then
+            UE.TrySet(t, "NetUpdateFrequency", was.hz)
+            UE.TrySet(t, "MinNetUpdateFrequency", was.min)
+        end
+        boosted[path] = nil
+    end
+end
+
+--[[
+    EVERY GLIDE THE GAME MAKES, SENT OFTENER. REPORTED (live, 3 Dec 2026,
+    the player on a guest): "check out is still glitchy when they place stuff
+    and when it gets scanned". MEASURED, both games recorded per frame: on
+    the host the items laid on the counter, and scanned to the bag, moved
+    every 11 ms; on the guest every 118-228 ms (p90 up to 1.1 s), with 4-6
+    jumps of more than 25 cm each - a prop is sent ten times a second at most
+    (Config.PropNetUpdateFrequency). So while the game glides a thing with a
+    PickupActor's own glides - "Move object to locations" and "Move object
+    to a location" (the scanner's, Scanner.txt @1130) - it is sent sixty
+    times a second for the glide's own length, and then goes back to what it
+    was. The return desk's own boost (above) keeps its tapes; this leaves
+    them to it.
+    NOT the customer's drop onto the counter: a probe on "Move object to
+    locations" saw 0 calls through four placings (01:27, 3 Dec) - that drop
+    is BTTask_DropProductAtCheckOut's own. A guest draws those glides itself
+    (propsmooth.lua); this is the extra, where the host's glide is found.
+]]
+local GLIDE_FN      = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C:Move object to locations"
+local GLIDE_ONE_FN  = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C:Move object to a location"
+local GLIDE_PAD     = 0.4          -- s after the glide's own length
+local GLIDE_DEFAULT = 1.5          -- s, if its times cannot be read
+local GLIDE_MAX     = 6.0
+local gliding = {}                 -- path -> { untilT, hz, min }
+local glideHook = { addr = nil, nextTry = 0, oneAddr = nil }
+Machines._glideBoost = true        -- tests and the dev bridge can turn it off
+
+local function glideSeconds(timesP)
+    local total = 0
+    pcall(function()
+        local arr = timesP
+        pcall(function() arr = timesP:get() end)
+        if type(arr) == "number" then total = arr return end   -- the one-place glide's time
+        arr:ForEach(function(_, e)
+            local v = e
+            pcall(function() v = e:get() end)
+            total = total + (tonumber(v) or 0)
+        end)
+    end)
+    if total <= 0 then total = GLIDE_DEFAULT end
+    return math.min(total, GLIDE_MAX)
+end
+
+local function onGlide(ctx, actorP, locsP, timesP)
+    if not (Machines._glideBoost and UE.IsServer()) then return end
+    -- (Actor to move, New Actor location to move to, Animation Time, Bezier
+    -- Intensity) - measured on the host's game; the thing moved is usually
+    -- the PickupActor itself.
+    local t = nil
+    pcall(function() t = actorP:get() end)
+    if not UE.alive(t) then
+        t = ctx
+        pcall(function() t = ctx:get() end)
+    end
+    if not UE.alive(t) then return end
+    local path = UE.pathOf(t)
+    if not path or boosted[path] then return end
+    local g = gliding[path]
+    if not g then
+        local hz = tonumber(UE.TryGet(t, "NetUpdateFrequency"))
+        if not hz then return end
+        g = { hz = hz, min = tonumber(UE.TryGet(t, "MinNetUpdateFrequency")) or 2 }
+        gliding[path] = g
+        if hz < BOOST_HZ then
+            UE.TrySet(t, "NetUpdateFrequency", BOOST_HZ)
+            UE.TrySet(t, "MinNetUpdateFrequency", BOOST_MIN)
+        end
+        stats.glides = (stats.glides or 0) + 1
+    end
+    g.untilT = os.clock() + glideSeconds(timesP) + GLIDE_PAD
+    pcall(function() t:ForceNetUpdate() end)
+end
+
+local function glideTick(now)
+    if now >= glideHook.nextTry then
+        glideHook.nextTry = now + 5
+        local f = StaticFindObject(GLIDE_FN)
+        local addr = nil
+        if UE.valid(f) then pcall(function() addr = f:GetAddress() end) end
+        if addr and glideHook.addr ~= addr then
+            local ok = pcall(function()
+                RegisterHook(GLIDE_FN, function(ctx, a1, a2, a3)
+                    Log.guard("a glide, sent oftener (host)", onGlide, ctx, a1, a2, a3)
+                end)
+            end)
+            if ok then glideHook.addr = addr end
+        end
+        -- (Actor to move, End Actor Location, End Component Location, New
+        -- Actor location to move to, Animation Time, Bezier Intensity)
+        local f1 = StaticFindObject(GLIDE_ONE_FN)
+        local addr1 = nil
+        if UE.valid(f1) then pcall(function() addr1 = f1:GetAddress() end) end
+        if addr1 and glideHook.oneAddr ~= addr1 then
+            local ok = pcall(function()
+                RegisterHook(GLIDE_ONE_FN, function(ctx, a1, a2, a3, a4, a5)
+                    Log.guard("a glide, sent oftener (host)", onGlide, ctx, a1, nil, a5)
+                end)
+            end)
+            if ok then glideHook.oneAddr = addr1 end
+        end
+    end
+    for path, g in pairs(gliding) do
+        if now >= g.untilT then
+            local t = UE.findObject(path)
+            if UE.alive(t) then
+                UE.TrySet(t, "NetUpdateFrequency", g.hz)
+                UE.TrySet(t, "MinNetUpdateFrequency", g.min)
+            end
+            gliding[path] = nil
+        end
+    end
+end
+Machines._onGlide, Machines._gliding = onGlide, function() return gliding end
+
 function Machines.tickHost(now)
-    if not UE.IsServer() or next(seated) == nil then return end
+    if not UE.IsServer() then return end
+    glideTick(now)
+    if next(seated) == nil then
+        if next(boosted) ~= nil then unboost() end
+        return
+    end
+    if Machines._boost and now >= boostNext then
+        boostNext = now + BOOST_EVERY
+        local atDesk = false
+        for _, s in pairs(seated) do if s.cls == "Return_C" then atDesk = true end end
+        if atDesk then boostDesk() elseif next(boosted) ~= nil then unboost() end
+    end
     for key, s in pairs(seated) do
         local pc = controllerNamed(key)
         local pawn = pc and UE.TryGet(pc, "Pawn") or nil
@@ -371,6 +663,8 @@ function Machines.tickHost(now)
             seated[key] = nil
             local m = machineNamed(s.machine)
             if m then freeMachine(m) end
+            -- Its drag cursors too (see "A GUEST WHO LEFT WHILE SEATED").
+            giveBackLeft(s)
             Log.info("machines: the %s freed - its guest is gone", s.cls)
         elseif (now - s.heard) > SIT_TIMEOUT then
             getUp(pc, "not heard from")
@@ -421,6 +715,33 @@ local function worldMachine()
     return nil
 end
 
+--- Guest: the camera to the host, if it is time. Once: the next sample
+--- follows in a thirtieth of a second.
+local function sendDrag(now)
+    if now < dragNext then return end
+    local loc, rot = cameraOf()
+    if loc then
+        Chan.sendAction(ACTION_DRAG, loc, rot, true)
+        dragNext = now + DRAG_EVERY
+    end
+end
+
+--- Guest: is this player at a machine the host works for it? (carrysync.lua:
+--- there a click is the host's to answer, whatever is in the hand.)
+function Machines.seatedGuest() return sitting ~= nil end
+
+--- Guest, main.lua's fast pump: is a drag on at a machine the host works?
+--- (Two things the mod already knows: no engine call.)
+function Machines.dragging()
+    return sitting ~= nil and require("input").isDown("LeftMouseButton")
+end
+
+--- Guest, between ticks while a drag is on.
+function Machines.fastGuest(now)
+    if not (UE.IsClient() and Machines.dragging()) then return end
+    sendDrag(now)
+end
+
 function Machines.tickGuest(now)
     if not UE.IsClient() then return end
     local m = worldMachine()
@@ -430,13 +751,7 @@ function Machines.tickGuest(now)
                 sitting, sitNext = m.at, now + SIT_EVERY
             end
         end
-        if now >= dragNext and require("input").isDown("LeftMouseButton") then
-            local loc, rot = cameraOf()
-            if loc then
-                Chan.sendAction(ACTION_DRAG, loc, rot)
-                dragNext = now + DRAG_EVERY
-            end
-        end
+        if require("input").isDown("LeftMouseButton") then sendDrag(now) end
     elseif sitting then
         Chan.sendAction(ACTION_SIT, sitting, { Pitch = 0, Yaw = 0, Roll = 0 })
         sitting = nil
@@ -456,9 +771,9 @@ function Machines.report()
     local n = 0
     for _ in pairs(seated) do n = n + 1 end
     return { ("Machines: %d guest(s) seated now; seated %d, got up %d, freed %d, refused %d;"
-              .. " drags: %d pressed, %d moved, %d let go, %d cursor(s) handed over")
+              .. " drags: %d pressed, %d moved, %d let go, %d cursor(s) handed over, %d given back")
         :format(n, stats.seated, stats.upAgain, stats.freed, stats.refused, stats.pressed, stats.dragged,
-                stats.released, stats.handedOver) }
+                stats.released, stats.handedOver, stats.givenBack or 0) }
 end
 
 function Machines.reset()
@@ -471,5 +786,6 @@ function Machines.anySeated() return next(seated) ~= nil end
 
 -- For the tests.
 Machines._seated = function() return seated end
+Machines._forgetPlaces = function() machinePlaces, machinePlacesAt = nil, -1e9 end
 
 return Machines
