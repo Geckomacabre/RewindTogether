@@ -529,6 +529,7 @@ handlers["rt.diag"] = function(_, dev)
     for _, line in ipairs(require("carrysync").statusLines()) do out(dev, "  " .. line) end
     for _, line in ipairs(require("tillmoney").statusLines()) do out(dev, "  " .. line) end
     for _, line in ipairs(require("propsmooth").statusLines()) do out(dev, "  " .. line) end
+    for _, line in ipairs(require("reconcile").report()) do out(dev, "  " .. line) end
     out(dev, "  " .. require("hostguard").report())
     out(dev, "  " .. require("remotefx").report())
     out(dev, "  " .. require("tutorials").report())

@@ -430,6 +430,7 @@ local function tick()
             CarrySync.reset()
             TillMoney.reset()
             require("propsmooth").reset()
+            require("reconcile").reset()
             require("hostguard").reset()
             require("remotefx").reset()
             require("tutorials").reset()
@@ -527,6 +528,8 @@ local function tick()
     -- jumps (propsmooth.lua). Guest only. (No local here: the chunk is near
     -- Lua's limit of 200.)
     phase("PropSmooth.tickGuest") require("propsmooth").tickGuest(now)
+    -- What is left of any ghost: things where the host does not have them (reconcile.lua).
+    phase("Reconcile.tickGuest") require("reconcile").tickGuest(now)
     -- A guest's own edit-mode effect follows its own tool (hostguard.lua).
     phase("HostGuard.tickGuest") require("hostguard").tickGuest(now)
     -- The host's tutorial popups and quest list, on this screen (tutorials.lua).

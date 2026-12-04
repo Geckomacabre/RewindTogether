@@ -8909,6 +8909,65 @@ end)()
     H.theWorld.NetDriver.ServerConnection = conn
 end)()
 
+-- GHOSTS, WHAT IS LEFT OF THEM (REPORTED, live, 4 Dec 2026: "he's seeing
+-- stuff where it isn't"). The guest checks each PickupActor against what the
+-- host last said about it - numbers on its own copy, nothing sent - and after
+-- two looks in a row puts a stray one where the host has it, hides one the
+-- host holds in a hand while it lies here, and hides one only its own game
+-- made. Hidden ones come back when the host lets go.
+;(function()
+    print("\n-- the guest's ghost check --")
+    local R = require("reconcile")
+    R.reset()
+    local conn = H.theWorld.NetDriver.ServerConnection
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+    local saved = H.world.objects["PickupActor_C"]
+    local function thing(cls, f)
+        local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = f.at })
+        local a = H.obj(cls, { RootComponent = root, Role = f.role or 1, bReplicateMovement = true, bHidden = false,
+            ReplicatedMovement = { Location = f.host or f.at }, AttachmentReplication = { AttachParent = f.hostParent },
+            bNetStartup = f.startup })
+        a.SetActorHiddenInGame = function(self, v) self.bHidden = v end
+        a.SetActorEnableCollision = function(self, v) self.solid = v end
+        a.OnRep_ReplicatedMovement = function(self)
+            local h = self.ReplicatedMovement.Location
+            self.RootComponent.RelativeLocation = { X = h.X, Y = h.Y, Z = h.Z }
+        end
+        return a
+    end
+    local stray = thing("videotape_C", { at = { X = 1500, Y = -1500, Z = 95 }, host = { X = 900, Y = 300, Z = 60 } })
+    local fine  = thing("videotape_C", { at = { X = 800, Y = 200, Z = 60 } })
+    local heldOnHost = thing("videotape_C", { at = { X = 1580, Y = -1460, Z = 95 },
+        hostParent = H.obj("AI_Character_C", {}) })
+    local ownOnly = thing("videotape_C", { at = { X = 1200, Y = -1400, Z = 95 }, role = 3 })
+    local levelTape = thing("videotape_C", { at = { X = 300, Y = 40, Z = 120 }, role = 3, startup = true })
+    local bill = thing("Money_Bill_C", { at = { X = 1500, Y = -1490, Z = 95 }, role = 3 })
+    H.world.objects["PickupActor_C"] = { stray, fine, heldOnHost, ownOnly, levelTape, bill }
+    local t = 500.0
+    local function round() UE.endFrame() UE.beginFrame() R.tickGuest(t) t = t + 1 end
+    round()
+    check("one look is not enough to touch anything",
+          stray.RootComponent.RelativeLocation.X == 1500 and heldOnHost.bHidden == false and ownOnly.bHidden == false,
+          "acted on the first look")
+    round()
+    check("a stray copy (60 cm or more from the host's last place, at rest) is put where the host has it",
+          stray.RootComponent.RelativeLocation.X == 900 and fine.RootComponent.RelativeLocation.X == 800,
+          tostring(stray.RootComponent.RelativeLocation.X))
+    check("a copy lying here while the host has it in a hand or a basket is hidden, collision off",
+          heldOnHost.bHidden == true and heldOnHost.solid == false, tostring(heldOnHost.bHidden))
+    check("a thing only this guest's game made is hidden; the level's own tapes and a guest's bills are not",
+          ownOnly.bHidden == true and levelTape.bHidden == false and bill.bHidden == false,
+          ("%s %s %s"):format(tostring(ownOnly.bHidden), tostring(levelTape.bHidden), tostring(bill.bHidden)))
+    heldOnHost.AttachmentReplication = { AttachParent = nil }
+    heldOnHost.ReplicatedMovement = { Location = { X = 1580, Y = -1460, Z = 95 } }
+    round()
+    check("... and shown again once the host lets go of it",
+          heldOnHost.bHidden == false and heldOnHost.solid == true, tostring(heldOnHost.bHidden))
+    H.world.objects["PickupActor_C"] = saved
+    H.theWorld.NetDriver.ServerConnection = conn
+    R.reset()
+end)()
+
 -- REPORTED (3 Dec 2026, a new store with the tutorial on, the host with a
 -- friend over the internet): a guest's design-tool picker ("Materials List")
 -- stayed on the host's screen, the guest's third shelf put the Design Tool
