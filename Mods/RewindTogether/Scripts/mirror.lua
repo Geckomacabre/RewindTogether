@@ -47,6 +47,10 @@ local P = {
     mat      = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Mat.ConsoleRental_Mat_C",
     till     = "/Game/VideoStore/asset/prop/CheckOut/MembershipMachine.MembershipMachine_C",
     door     = "/Game/VideoStore/asset/prop/Door/Door.Door_C",
+    slush    = "/Game/VideoStore/asset/prop/Slush/SlushMachine.SlushMachine_C",
+    knob     = "/Game/VideoStore/asset/prop/Slush/SlushMachine-Knob.SlushMachine-Knob_C",
+    pump     = "/Game/VideoStore/asset/prop/Slush/SlushPump.SlushPump_C",
+    ice      = "/Game/VideoStore/asset/prop/Slush/SlushMachine_Ice.SlushMachine_Ice_C",
 }
 
 -- { class path, function, argument kinds } - "b" bool, "n" number. The
@@ -151,7 +155,36 @@ local LIST = {
     -- / Reset Door UI, bp/Door_FrontDoor.txt @1132 @1516): a guest's copy is
     -- never bound to the weather and never shows it (doors.lua).
     { P.door,     "Toggle 3D Widget",                       "b" },
+    --[[
+        THE SLUSHIE MACHINE. REPORTED (1.9.6): "slushie machine is broken for
+        guest as well". A guest works its own copy (concessions.lua), but
+        what the host does there - or a staff member - played on the host's
+        copy only: the knob's press and its ice sound (SlushMachine-Knob
+        Animation Press Knob / Toggle Ice Audio), the pump's stroke and its
+        flavour (SlushPump Animation Pump; not its hover glow, which only
+        says where the host's cursor is), the machine
+        shaking with the pour (Toggle Shake Animation, with its vfx_pourICe:
+        Put Ice - Start / Stop pressing Knob turn both on and off together,
+        bp/SlushMachine.txt @553-@579), the ice inside (SlushMachine_Ice Toggle
+        Ice), the light and the spinning top. All
+        timelines, sounds and visibility of the machine's own parts. Put Ice -
+        Start / Stop take the knob as an object (not sent) and fill the
+        machine's "Slush Cup current use", which a guest's copy does not have:
+        their parts are sent instead. The cup itself - how full, which flavour
+        - is concessions.lua's. Not played on the machine the guest itself
+        is working (its own game moves those parts).
+    ]]
+    { P.slush,    "Toggle Shake Animation",                 "b", nil, vfx = "vfx_pourICe" },
+    { P.slush,    "Toggle Ice Light",                       "b" },
+    { P.slush,    "Toggle Spining Decoration",              "b" },
+    { P.knob,     "Animation Press Knob",                   "bn" },
+    { P.knob,     "Toggle Ice Audio",                       "b" },
+    { P.pump,     "Animation Pump",                         "n" },
+    { P.ice,      "Toggle Ice",                             "b" },
 }
+-- The slushie machine's parts (above): not on the one this guest works itself.
+local SLUSH_PARTS = { [P.slush] = true, [P.knob] = true, [P.pump] = true, [P.ice] = true }
+local OWN_MACHINE = 300.0     -- cm: a part of the machine the guest sits at stands within this of it
 -- Components watched by class: { name, "rel" | "world" }. A "world" one is
 -- read and put by its world place (its parent changes on the way).
 local PARTS = {
@@ -613,7 +646,18 @@ local function play(line)
     -- The coiling back-alley door's own Toggle Door destroys its meshes (an
     -- expansion bought): worldsync's, never played here (doors.lua).
     if e[1] == P.door and cls == "Door_BackAlley_Coiling_C" then return end
-    local actor = nearest(cls, { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) })
+    local at = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+    if SLUSH_PARTS[e[1]] then
+        local m = require("guestinput").machine()
+        if m and m.localPlay and m.at then
+            local dx, dy, dz = m.at.X - at.X, m.at.Y - at.Y, m.at.Z - at.Z
+            if dx * dx + dy * dy + dz * dz <= OWN_MACHINE * OWN_MACHINE then
+                stats.own = (stats.own or 0) + 1
+                return
+            end
+        end
+    end
+    local actor = nearest(cls, at)
     if not actor then stats.missed = stats.missed + 1 return end
     local values, k = {}, 0
     for v in (args .. ","):gmatch("([^,]*),") do
@@ -644,6 +688,13 @@ local function play(line)
     end
     if pcall(function() actor[fn](actor, table.unpack(values, 1, #e[3])) end) then
         stats.played = stats.played + 1
+        if e.vfx then
+            -- The machine's own effect, on and off with the shake (a literal from LIST).
+            local fx = UE.TryGet(actor, e.vfx)
+            if UE.valid(fx) then
+                pcall(function() if values[1] then fx:Activate(false) else fx:Deactivate() end end)
+            end
+        end
     end
 end
 
@@ -668,6 +719,11 @@ function Mirror.reset()
 end
 
 function Mirror.init()
+    -- The slushie machine's parts by their own short names (ue.lua learns the
+    -- others from a live one; these are child actors of the machine).
+    for _, path in ipairs({ P.knob, P.pump, P.ice }) do
+        UE.knowClass(path:match("([^%.]+)$"), path, true)
+    end
     Chan.on("anim", function(f) Log.guard("machine animations", onAnim, f) end)
     Chan.on("stk", function(f) Log.guard("tape stickers", onStickers, f) end)
 end
