@@ -1,6 +1,6 @@
 Rewind Together
-Version: 1.9.6
-Built:   2026-12-03
+Version: 1.9.7
+Built:   2026-12-04
 Game:    Retro Rewind (Steam AppID 3552140), tested on Steam build
          26584658 (the Video Game Rental update and its 11 Nov patch)
 Engine:  Unreal Engine 5.4
@@ -16,6 +16,27 @@ type it, press Enter), or the launcher's Play tab.
 
 You need your own copy of Retro Rewind on Steam. Nothing from the
 game is included here: this is only the mod.
+
+
+CHANGES IN 1.9.7  -  fixes from a long live session with a friend.
+------------------------------------------------------
+  * Smoother for the host: the mod's work is spread over every frame
+    instead of one burst ten times a second (the host's mouse jitter).
+  * Guests: no more things where they aren't (stale positions after a
+    new day, items left behind), bought furniture boxes appear at once,
+    and items placed on the counter glide smoothly over the internet.
+  * Guests: holographic tapes and game cartridges look right, the phone
+    reservation marker shows over the tape, the rewinder shows its tape,
+    the expansion board shows every room's name and price.
+  * Doors open and close for everyone (the tape dealer's back door). A
+    guest can close the store and start the next day.
+  * Slushie machine works for guests (straw, top-ups, staff cups).
+  * Guests' E/V/B tool labels, the store sign's colours, sunglasses on
+    customers, and the crosshair no longer following the host's look.
+  * Fast clicks on the till's money all count.
+  * Your view height follows your character's height.
+  * Name tags no longer fail after a crash; the guest can send their
+    log to the host (opt-in: launcher Diagnostics, or rt.sharelog).
 
 
 CHANGES IN 1.9.6  -  a guest's tools, pickers and tutorials stay on
