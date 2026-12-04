@@ -76,11 +76,41 @@ local PLAYER_MAX    = 12      -- of those, near another player (shelved tapes ar
 local SPHERE_OP     = "finding the things near the checkouts (guest)"
 local OWN_FOR       = 0.3     -- s a thing the guest's own game moves is left alone
 
+--[[
+    1.9.7: A REAL CONNECTION. REPORTED (live, 4 Dec 2026, 1.9.6, the friend on
+    a guest over the internet): "when things get placed on the counter it's
+    still laggy". 1.9.6 glided each step over the average gap between updates
+    and stopped dead at each one: with 30-60 ms of jitter every late update
+    left the thing standing still until it came, then hurried it on - a
+    stutter at every other step.
+
+    Now a jitter buffer. Each update is kept with the time it arrived; the
+    thing is drawn where the updates say it was a little in the past - the
+    average gap plus two of its deviations, measured from the updates
+    themselves (for all things: the deviation is the connection's) - so the
+    next update is nearly always in before it is needed. It never goes past
+    the last update (no guessing ahead, so no overshoot to come back from).
+    When no update has come for longer than the gaps ever are, the thing has
+    come to rest: what is left of the glide plays SETTLE_RATE times as fast
+    and it ends exactly where the host's last update put it.
+]]
+local SETTLE_RATE   = 4.0     -- how much faster the rest of a glide plays once the thing is at rest
+local MAX_BEHIND    = 0.35    -- s: further behind the last update than this, it plays twice as fast
+local DELAY_MIN, DELAY_MAX = 0.04, 0.30
+local KEEP          = 8       -- updates kept per thing
+local net = { mean = GAP_FIRST, dev = 0.02, n = 0 }
+
 local FRAME_HOOK = "/Game/VideoStore/core/pawn/Player_Character.Player_Character_C:ReceiveTick"
 local PICKUP     = "/Game/VideoStore/core/blueprint/PickupActor.PickupActor_C"
 local KSL        = "/Script/Engine.Default__KismetSystemLibrary"
 local OWN_TIMELINES = { "Timeline Move Animation", "Timeline Move Animations", "Timeline Move Object to Player Hand" }
 local MACHINES   = { "CheckOut_C", "Return_C" }
+-- Not these: the return desk's tape case (a PickupActor) is placed by
+-- mirror.lua - its own animations on this screen, its tape put where the
+-- host's is - and a glide of its root under that is a second hand on it.
+local NOT_THESE  = { videotape_FullDetail_C = true }
+-- Only the till's counter is for scanning (forCounter).
+local COUNTER    = "CheckOut_C"
 local OBJECT_TYPES = { 0, 1, 2, 3, 4, 5 }   -- static, dynamic, pawn, physics body, vehicle, destructible
 
 local cfg = nil
@@ -89,7 +119,7 @@ local cfg = nil
 --           gliding, held, byPlayer, lastUpd, gap, ownUntil, seen }
 local tracked, count, playerCount = {}, 0, 0
 local order = {}              -- the paths, the gliding ones looked at first
-local nextSpheres, lastFrame = 0, -1
+local nextSpheres, lastFrame, lastFrameWall = 0, -1, 0
 local hooked, hookNext = nil, 0
 local stats = { glides = 0, steps = 0, snaps = 0, attached = 0, own = 0, frames = 0,
                 maxFrameMs = 0, sumUs = 0, overBudget = 0, found = 0, spheres = 0 }
@@ -157,7 +187,7 @@ end
 ]]
 local NO_PICKUP = "can be Pick Up"
 local function forCounter(a, st)
-    if st.byPlayer or st.counter then return end
+    if st.byPlayer or st.counter or not st.atTill then return end
     st.counter = true
     if UE.TryGet(a, NO_PICKUP) == true then
         UE.TrySet(a, NO_PICKUP, false)
@@ -189,7 +219,7 @@ local function track(path, x, y, z, p, yw, r, now, held, byPlayer)
     local st = { x = x, y = y, z = z, p = p, yw = yw, r = r,
                  tx = x, ty = y, tz = z, tp = p, tyw = yw, tr = r,
                  gliding = false, held = held == true, byPlayer = byPlayer == true,
-                 lastUpd = -1e9, gap = GAP_FIRST, ownUntil = -1e9, seen = now }
+                 lastUpd = -1e9, ownUntil = -1e9, seen = now, extra = 0 }
     tracked[path] = st
     count = count + 1
     if st.byPlayer then playerCount = playerCount + 1 end
@@ -203,6 +233,25 @@ local function put(root, x, y, z, p, yw, r)
     pcall(function() root:SetAbsolute(false, false, false) end)
 end
 
+local function clamp(v, lo, hi) if v < lo then return lo elseif v > hi then return hi end return v end
+
+--- The gaps between one thing's updates while it moves: the connection's.
+local function noteGap(gap)
+    if gap <= 0 or gap > 0.4 then return end
+    net.n = net.n + 1
+    local err = gap - net.mean
+    net.mean = clamp(net.mean + err * 0.125, GAP_MIN, GAP_MAX)
+    net.dev = clamp(net.dev + (math.abs(err) - net.dev) * 0.25, 0.0, 0.2)
+end
+local function delay() return clamp(net.mean + 2.0 * net.dev, DELAY_MIN, DELAY_MAX) end
+local function restAfter() return net.mean + 3.0 * net.dev + 0.03 end
+
+--- A thing the host put away, out of the guest's hands: no longer drawn here.
+local function stopFollowing(path, st, why)
+    stats[why] = (stats[why] or 0) + 1
+    forget(path)
+end
+
 --- One thing, one frame. Returns false when it is no longer followed.
 local function step(path, st, now)
     -- valid, not alive: a frame's look must stay cheap, and a thing being
@@ -212,17 +261,24 @@ local function step(path, st, now)
     if not UE.valid(a) then forget(path) return false end
     local root = UE.TryGet(a, "RootComponent")
     if not UE.valid(root) then forget(path) return false end
+    -- GHOSTS (1.9.7). The host hid it (rented, sold, bagged): a glide must
+    -- not go on drawing it, nor leave it where the glide had got to.
+    if UE.TryGet(a, "bHidden") == true then stopFollowing(path, st, "hidden") return false end
+    local dt = clamp(now - (st.lastNow or now), 0.0, 0.1)
+    st.lastNow = now
     if st.held or st.gliding then
         if attached(root) then
             -- In a basket or a hand (or taken into one mid-glide): what holds
             -- it moves it. Watched for the moment it lets go.
             if st.gliding then stats.attached = stats.attached + 1 end
-            st.held, st.gliding = true, false
+            st.held, st.gliding, st.q = true, false, nil
             return true
         end
     end
     local x, y, z = vec(UE.TryGet(root, "RelativeLocation"))
     if not x then return true end
+    -- Out for rent, a tape waits at the world's origin on the host.
+    if math.abs(x) < 1 and math.abs(y) < 1 and math.abs(z) < 1 then stopFollowing(path, st, "origin") return false end
     if st.held then
         -- Let go: from here on the updates are the host's glide. Where it is
         -- now is where it starts (where the basket held it on this screen).
@@ -230,7 +286,7 @@ local function step(path, st, now)
         st.x, st.y, st.z = x, y, z
         st.p, st.yw, st.r = rot(UE.TryGet(root, "RelativeRotation"))
         st.tx, st.ty, st.tz, st.tp, st.tyw, st.tr = st.x, st.y, st.z, st.p, st.yw, st.r
-        st.lastUpd = now
+        st.lastUpd, st.q = now, nil
         stats.letGo = (stats.letGo or 0) + 1
         forCounter(a, st)
         return true
@@ -253,33 +309,70 @@ local function step(path, st, now)
             end
             st.x, st.y, st.z, st.p, st.yw, st.r = x, y, z, p, yw, r
             st.tx, st.ty, st.tz, st.tp, st.tyw, st.tr = x, y, z, p, yw, r
-            st.gliding, st.lastUpd = false, now
+            st.gliding, st.lastUpd, st.q = false, now, nil
             return true
         end
-        local gap = now - st.lastUpd
-        if gap <= GAP_MAX * 2 then
-            st.gap = math.max(GAP_MIN, math.min(GAP_MAX, 0.5 * st.gap + 0.5 * gap))
+        if st.gliding and st.q then
+            noteGap(now - st.lastUpd)
+        else
+            -- A new glide, from where it is drawn: as if that had come one
+            -- gap before this update.
+            if not st.gliding then stats.glides = stats.glides + 1 end
+            st.q = { { t = now - net.mean, x = st.x, y = st.y, z = st.z, p = st.p, yw = st.yw, r = st.r } }
+            st.extra, st.rt = 0, nil
         end
-        if not st.gliding then stats.glides = stats.glides + 1 end
         forCounter(a, st)
-        st.sx, st.sy, st.sz, st.sp, st.syw, st.sr = st.x, st.y, st.z, st.p, st.yw, st.r
+        local q = st.q
+        -- Stamped when it came - but two that came close together (one held
+        -- up, the next not) were sent a gap apart: drawn a gap apart too, or
+        -- the thing would dart between them.
+        local at = math.max(now, q[#q].t + 0.6 * net.mean)
+        q[#q + 1] = { t = at, x = x, y = y, z = z, p = p, yw = yw, r = r }
+        if #q > KEEP then table.remove(q, 1) end
         st.tx, st.ty, st.tz, st.tp, st.tyw, st.tr = x, y, z, p, yw, r
-        st.t0, st.dur, st.lastUpd, st.gliding = now, st.gap, now, true
+        st.lastUpd, st.gliding = now, true
         stats.steps = stats.steps + 1
     end
-    if st.gliding then
-        local t = (now - st.t0) / st.dur
-        if t >= 1.0 then
-            -- The end of this step: exactly where the host's update put it.
-            st.x, st.y, st.z, st.p, st.yw, st.r = st.tx, st.ty, st.tz, st.tp, st.tyw, st.tr
-            st.gliding = false
+    if st.gliding and st.q then
+        local q = st.q
+        local last = q[#q]
+        local resting = now - st.lastUpd > restAfter()
+        -- The play head: where the updates said it was, a buffer's worth ago.
+        if resting then
+            st.extra = st.extra + dt * (SETTLE_RATE - 1.0)
+        elseif now - delay() + st.extra < last.t - MAX_BEHIND then
+            st.extra = st.extra + dt                     -- far behind: twice as fast
+        elseif st.extra > 0 then
+            st.extra = math.max(0.0, st.extra - dt * 0.25)   -- ahead after a settle: a little slower, never back
+        end
+        -- Never back: the buffer grows when the gaps do, and a play head
+        -- that followed it back would draw the thing going backwards.
+        local rt = math.max(now - delay() + st.extra, (st.rt or -1e9) + dt * 0.5)
+        st.rt = rt
+        if rt >= last.t then
+            st.x, st.y, st.z, st.p, st.yw, st.r = last.x, last.y, last.z, last.p, last.yw, last.r
+            if resting then
+                -- At rest: exactly where the host's last update put it.
+                st.gliding, st.q = false, nil
+                stats.settles = (stats.settles or 0) + 1
+            else
+                stats.waits = (stats.waits or 0) + 1     -- the buffer ran dry: it waits, it does not guess
+            end
         else
-            st.x = st.sx + (st.tx - st.sx) * t
-            st.y = st.sy + (st.ty - st.sy) * t
-            st.z = st.sz + (st.tz - st.sz) * t
-            st.p = lerpAngle(st.sp, st.tp, t)
-            st.yw = lerpAngle(st.syw, st.tyw, t)
-            st.r = lerpAngle(st.sr, st.tr, t)
+            local i = 1
+            while i < #q and q[i + 1].t <= rt do i = i + 1 end
+            local A, B = q[i], q[i + 1] or q[i]
+            local t = 0.0
+            if B ~= A and B.t > A.t then t = clamp((rt - A.t) / (B.t - A.t), 0.0, 1.0) end
+            if rt < A.t then t = 0.0 end
+            st.x = A.x + (B.x - A.x) * t
+            st.y = A.y + (B.y - A.y) * t
+            st.z = A.z + (B.z - A.z) * t
+            st.p = lerpAngle(A.p, B.p, t)
+            st.yw = lerpAngle(A.yw, B.yw, t)
+            st.r = lerpAngle(A.r, B.r, t)
+            -- What is behind the play head is done with.
+            for _ = 2, i do table.remove(q, 1) end
         end
         put(root, st.x, st.y, st.z, st.p, st.yw, st.r)
     end
@@ -290,7 +383,7 @@ function PropSmooth._frame(now)
     now = now or os.clock()
     if count == 0 or not on() then return end
     if now - lastFrame < FRAME_EVERY then return end
-    lastFrame = now
+    lastFrame, lastFrameWall = now, os.clock()
     stats.frames = stats.frames + 1
     local t0 = us()
     -- The gliding ones first; the others while the frame's share lasts -
@@ -362,7 +455,7 @@ local function hookFrames(now)
 end
 
 --- The things near one place: one engine query.
-local function near(ks, cls, ctx, x, y, z, reach, now, found, byPlayer)
+local function near(ks, cls, ctx, x, y, z, reach, now, found, byPlayer, atTill)
     local out = {}
     Safety.guard(SPHERE_OP, function()
         ks:SphereOverlapActors(ctx, { X = x, Y = y, Z = z }, reach, OBJECT_TYPES, cls, {}, out)
@@ -378,7 +471,7 @@ local function near(ks, cls, ctx, x, y, z, reach, now, found, byPlayer)
     end)
     UE.releaseOut(out)
     for _, a in ipairs(list) do
-        if UE.alive(a) and UE.TryGet(a, "bHidden") ~= true then
+        if UE.alive(a) and UE.TryGet(a, "bHidden") ~= true and not NOT_THESE[UE.ClassNameOf(a) or ""] then
             local root = UE.TryGet(a, "RootComponent")
             -- Held: in a basket by the checkout (or another player's hand) -
             -- followed for the moment it is let go. Not what the guest holds.
@@ -400,7 +493,10 @@ local function near(ks, cls, ctx, x, y, z, reach, now, found, byPlayer)
                             if st then stats.found = stats.found + 1 end
                         end
                     end
-                    if st then st.seen = now end
+                    if st then
+                        st.seen = now
+                        if atTill then st.atTill = true end
+                    end
                 end
             end
         end
@@ -411,6 +507,14 @@ end
 function PropSmooth.tickGuest(now)
     if not UE.IsClient() or not on() then return end
     hookFrames(now)
+    -- The frame hook is a pawn's tick. Should it stop (a pawn gone, ticks
+    -- switched off), a thing mid-glide would stay where the glide had got to
+    -- - a ghost. This tick moves them on instead.
+    if count > 0 and os.clock() - lastFrameWall > 0.15 then
+        stats.fallback = (stats.fallback or 0) + 1
+        local okF = pcall(PropSmooth._frame, us() / 1e6)
+        if not okF then PropSmooth._on = false PropSmooth._settle() end
+    end
     if now < nextSpheres then return end
     nextSpheres = now + SPHERES_EVERY
     local ks, cls = StaticFindObject(KSL), StaticFindObject(PICKUP)
@@ -421,17 +525,17 @@ function PropSmooth.tickGuest(now)
     if UE.valid(cam) then pcall(function() cx, cy, cz = vec(cam:GetCameraLocation()) end) end
     if not cx then return end
     local found = {}
-    local function at(actor, reach)
+    local function at(actor, reach, atTill)
         local x, y, z = nil, nil, nil
         pcall(function() x, y, z = vec(actor:K2_GetActorLocation()) end)
         if not x then return end
         local dx, dy, dz = x - cx, y - cy, z - cz
         if dx * dx + dy * dy + dz * dz > VIEW_RANGE * VIEW_RANGE then return end
-        near(ks, cls, actor, x, y, z, reach, now, found, reach == PLAYER_REACH)
+        near(ks, cls, actor, x, y, z, reach, now, found, reach == PLAYER_REACH, atTill)
     end
     for _, short in ipairs(MACHINES) do
         for _, m in ipairs(UE.findAll(short) or {}) do
-            if UE.alive(m) then at(m, MACHINE_REACH) end
+            if UE.alive(m) then at(m, MACHINE_REACH, short == COUNTER) end
         end
     end
     local mine = UE.GetPawn()
@@ -449,16 +553,20 @@ end
 
 function PropSmooth.reset()
     tracked, count, playerCount, order = {}, 0, 0, {}
-    nextSpheres, lastFrame = 0, -1
+    nextSpheres, lastFrame, lastFrameWall = 0, -1, 0
+    net.mean, net.dev, net.n = GAP_FIRST, 0.02, 0
 end
 
 function PropSmooth.stats() return stats end
 function PropSmooth.statusLines()
-    return { ("props gliding on this screen: %d followed, %d glides (%d steps), %d let go (%d for scanning only), %d snapped, %d taken, %d own; a frame %.3f ms on average, %.2f ms at most, %d over budget")
+    return { ("props gliding on this screen: updates %.0f ms apart +/- %.0f ms, drawn %.0f ms behind; %d settled, %d waits; %d hidden, %d at the origin let go")
+        :format(net.mean * 1000, net.dev * 1000, delay() * 1000, stats.settles or 0, stats.waits or 0, stats.hidden or 0, stats.origin or 0),
+             ("props gliding on this screen: %d followed, %d glides (%d steps), %d let go (%d for scanning only), %d snapped, %d taken, %d own; a frame %.3f ms on average, %.2f ms at most, %d over budget")
         :format(count, stats.glides, stats.steps, stats.letGo or 0, stats.counter or 0, stats.snaps, stats.attached, stats.own,
                 stats.frames > 0 and stats.sumUs / stats.frames / 1000 or 0, stats.maxFrameMs, stats.overBudget) }
 end
 PropSmooth._tracked = function() return tracked end
 PropSmooth._track = track
+PropSmooth._net = function() return net end
 
 return PropSmooth

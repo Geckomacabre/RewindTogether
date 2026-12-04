@@ -8598,6 +8598,7 @@ end)()
     local a, root = item(100, 0, 60)
     local path = UE.pathOf(a)
     PS._track(path, 100, 0, 60, 0, 0, 0, 10.0)
+    PS._tracked()[path].atTill = true
     PS._frame(10.0)
     local still = root.flushes
     root.RelativeLocation = { X = 130, Y = 0, Z = 60 }
@@ -8608,22 +8609,28 @@ end)()
     local x2, yaw2 = root.RelativeLocation.X, root.RelativeRotation.Yaw
     PS._frame(10.21)
     local x3, yaw3 = root.RelativeLocation.X, root.RelativeRotation.Yaw
+    local tEnd = nil
+    for k = 1, 30 do
+        PS._frame(10.21 + k * 0.016)
+        if root.RelativeLocation.X == 130 and not PS._tracked()[path].gliding then tEnd = 10.21 + k * 0.016 break end
+    end
     check("an update from the host is drawn as a glide from where the thing was to where the host put it, ending exactly there",
-          still == 0 and x1 == 100 and math.abs(x2 - 115) < 0.01 and math.abs(yaw2 - 10) < 0.01
-          and x3 == 130 and yaw3 == 20 and root.flushes == 3,
-          ("%s %s %s %s %s flushes=%d"):format(tostring(still), tostring(x1), tostring(x2), tostring(x3), tostring(yaw2), root.flushes))
+          still == 0 and x1 == 100 and x2 > 100 and x3 > x2 and x3 < 130 and yaw2 > 0 and yaw3 > yaw2
+          and tEnd ~= nil and tEnd < 10.45 and root.RelativeRotation.Yaw == 20,
+          ("%s %s %s %s %s end=%s"):format(tostring(still), tostring(x1), tostring(x2), tostring(x3), tostring(yaw2), tostring(tEnd)))
+    PS._frame(10.5)
     local fl = root.flushes
     root.RelativeLocation = { X = 430, Y = 0, Z = 60 }
-    PS._frame(10.3)
+    PS._frame(10.55)
     check("a thing put somewhere else (a jump of more than 2 m) is not glided there",
           root.RelativeLocation.X == 430 and root.flushes == fl, tostring(root.flushes - fl))
     root.RelativeLocation = { X = 460, Y = 0, Z = 60 }
-    PS._frame(10.4)
+    PS._frame(10.6)
     root.AttachParent = H.obj("SceneComponent", { __isActor = false })
     root.RelativeLocation = { X = 5, Y = 0, Z = 0 }
     local flA = root.flushes
-    PS._frame(10.42)
-    PS._frame(10.5)
+    PS._frame(10.62)
+    PS._frame(10.65)
     check("a thing taken into a hand or a basket mid-glide is left to what holds it",
           root.RelativeLocation.X == 5 and root.flushes == flA and PS._tracked()[path].held == true,
           tostring(root.RelativeLocation.X))
@@ -8631,12 +8638,12 @@ end)()
     -- where it is is where it starts, and the next update is glided.
     root.AttachParent = nil
     root.RelativeLocation = { X = 1561, Y = -1520, Z = 60 }
-    PS._frame(10.6)
+    PS._frame(10.8)
     local flB = root.flushes
     root.RelativeLocation = { X = 1581, Y = -1514, Z = 78 }
-    PS._frame(10.7)
+    PS._frame(10.9)
     local xs = root.RelativeLocation.X
-    PS._frame(10.75)
+    PS._frame(10.97)
     local xm = root.RelativeLocation.X
     check("a thing a customer takes out of the basket glides up to the counter from its first update",
           root.flushes == flB + 2 and xs == 1561 and xm > 1561 and xm < 1581 and PS._tracked()[path].held == false,
@@ -8687,6 +8694,187 @@ end)()
     H.staticObjects[KSL], H.staticObjects[PICK] = nil, nil
     H.theWorld.NetDriver.ServerConnection = conn
     PS.reset()
+end)()
+
+-- REPORTED (live, 4 Dec 2026, 1.9.6, the friend on a guest over the
+-- internet): "when things get placed on the counter it's still laggy on the
+-- friend's side". dev/netsim.py's cases, here without the game: a customer's
+-- placing (0.45 s from the basket up onto the counter, 10 updates a second),
+-- each update held for half the round trip plus or minus the jitter, kept in
+-- order, the odd one lost (Unreal sends the newer place in the next; only a
+-- lost last one comes again, a round trip late). The guest draws at 60 fps.
+;(function()
+    print("\n-- props over a real connection: 80-200 ms, 30-60 ms jitter, 1-3% loss --")
+    local PS = require("propsmooth")
+    local conn = H.theWorld.NetDriver.ServerConnection
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+    local function lcg(seed)
+        local st = seed
+        return function() st = (st * 1103515245 + 12345) % 2147483648 return st / 2147483648 end
+    end
+    local A, B = { X = 1500, Y = -1500, Z = 60 }, { X = 1580, Y = -1460, Z = 95 }
+    local BA = { X = B.X - A.X, Y = B.Y - A.Y, Z = B.Z - A.Z }
+    local L2 = BA.X * BA.X + BA.Y * BA.Y + BA.Z * BA.Z
+    local function hostAt(t)
+        local u = math.max(0, math.min(1, t / 0.45))
+        return { X = A.X + BA.X * u, Y = A.Y + BA.Y * u, Z = A.Z + BA.Z * u }
+    end
+    local function progress(v) return ((v.X - A.X) * BA.X + (v.Y - A.Y) * BA.Y + (v.Z - A.Z) * BA.Z) / L2 end
+    local function run(lagMs, jitMs, lossPct, seed, placings)
+        PS.reset()
+        local rnd = lcg(seed)
+        local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = A.X, Y = A.Y, Z = A.Z },
+            RelativeRotation = { Pitch = 0, Yaw = 0, Roll = 0 } })
+        root.SetAbsolute = function() end
+        local a = H.obj("videotape_C", { RootComponent = root, bHidden = false })
+        local path = UE.pathOf(a)
+        local T0 = 100.0
+        PS._track(path, A.X, A.Y, A.Z, 0, 0, 0, T0)
+        local m = { maxStep = 0, overshoot = 0, late = 0, stallFrac = 0, rawStep = 0, back = 0 }
+        local stalls, moving = 0, 0
+        for n = 0, placings - 1 do
+            local base = T0 + n * 2.0
+            -- Back in the basket between placings (a jump: snapped).
+            if n > 0 then
+                root.AttachParent = H.obj("SceneComponent", { __isActor = false })
+                root.RelativeLocation = { X = 5, Y = 0, Z = 10 }     -- in the basket
+                PS._frame(base - 0.3)
+                root.AttachParent = nil
+                root.RelativeLocation = { X = A.X, Y = A.Y, Z = A.Z }
+                PS._frame(base - 0.2)
+                PS._frame(base - 0.18)
+            end
+            local deliveries, lastAt = {}, 0
+            local prev = A
+            for k = 1, 5 do
+                local ts = k * 0.1
+                local pos = hostAt(ts)
+                local at = ts + lagMs / 2000 + (rnd() * 2 - 1) * jitMs / 1000
+                local lost = rnd() * 100 < lossPct
+                if lost and k == 5 then at, lost = at + lagMs / 1000, false end
+                at = math.max(at, lastAt + 0.0001)
+                lastAt = at
+                if not lost then
+                    -- What the guest's screen would jump by without this.
+                    local d = math.sqrt((pos.X - prev.X) ^ 2 + (pos.Y - prev.Y) ^ 2 + (pos.Z - prev.Z) ^ 2)
+                    if d > m.rawStep then m.rawStep = d end
+                    prev = pos
+                    deliveries[#deliveries + 1] = { at = base + at, pos = pos }
+                end
+            end
+            local lastDelivery = deliveries[#deliveries].at
+            local di, latestU, last, lastU = 1, 0, { X = A.X, Y = A.Y, Z = A.Z }, 0
+            local done, restOff = nil, nil
+            local t = base
+            while t < base + 1.3 do
+                while deliveries[di] and deliveries[di].at <= t do
+                    local p = deliveries[di].pos
+                    root.RelativeLocation = { X = p.X, Y = p.Y, Z = p.Z }
+                    latestU = progress(p)
+                    di = di + 1
+                end
+                PS._frame(t)
+                local v = root.RelativeLocation
+                local d = math.sqrt((v.X - last.X) ^ 2 + (v.Y - last.Y) ^ 2 + (v.Z - last.Z) ^ 2)
+                -- A frame that landed an update is the engine's jump, not the glide's.
+                if d > m.maxStep and progress(v) <= latestU + 1e-9 then m.maxStep = d end
+                local u = progress(v)
+                if u < lastU - 1e-6 then m.back = math.max(m.back or 0, lastU - u) end
+                lastU = u
+                if u > latestU + 1e-6 or u > 1 + 1e-6 then m.overshoot = math.max(m.overshoot, u - latestU) end
+                if u > 0.001 and u < 0.999 then
+                    moving = moving + 1
+                    if d < 0.01 then stalls = stalls + 1 end
+                end
+                if not done and v.X == B.X and v.Y == B.Y and v.Z == B.Z then done = t end
+                if not restOff and done and not (PS._tracked()[path] or {}).gliding then restOff = t end
+                last = { X = v.X, Y = v.Y, Z = v.Z }
+                t = t + 1 / 60
+            end
+            local lateBy = done and (done - lastDelivery) or 99
+            if lateBy > m.late then m.late = lateBy end
+            if not restOff or restOff - lastDelivery > 0.5 then m.notOff = (m.notOff or 0) + 1 end
+        end
+        m.stallFrac = moving > 0 and stalls / moving or 1
+        return m
+    end
+    local cases = { { 80, 30, 1, 11 }, { 150, 45, 2, 22 }, { 200, 60, 3, 33 }, { 120, 60, 3, 44 }, { 200, 30, 1, 55 } }
+    local worst = { maxStep = 0, overshoot = 0, late = 0, stallFrac = 0, rawStep = 0, back = 0 }
+    local lines = {}
+    for _, c in ipairs(cases) do
+        local m = run(c[1], c[2], c[3], c[4], 6)
+        for k, v in pairs(m) do if v > (worst[k] or 0) then worst[k] = v end end
+        worst.ratio = math.max(worst.ratio or 0, m.maxStep / m.rawStep)
+        lines[#lines + 1] = ("%dms+/-%d %d%%: step %.1f cm (raw %.1f), over %.3f, there %.0f ms after the last update, still %.0f%%")
+            :format(c[1], c[2], c[3], m.maxStep, m.rawStep, m.overshoot, m.late * 1000, m.stallFrac * 100)
+    end
+    for _, l in ipairs(lines) do print("     " .. l) end
+    check("over 80-200 ms with 30-60 ms jitter and 1-3% loss a placed thing moves in small steps, never a raw update's jump",
+          worst.ratio < 0.45, ("%.2f of a raw jump at worst"):format(worst.ratio))
+    check("... never goes past where the host's latest update put it (no overshoot to come back from)",
+          worst.overshoot < 1e-6, ("%.4f"):format(worst.overshoot))
+    check("... and never goes backwards along its way",
+          worst.back < 1e-6, ("%.4f"):format(worst.back))
+    check("... and comes to rest exactly where the host put it, soon after the last update",
+          worst.late < 0.30 and (worst.notOff or 0) == 0, ("%.0f ms, %d never let be"):format(worst.late * 1000, worst.notOff or 0))
+    check("... standing still mid-glide on few frames (the jitter buffer covers the late ones)",
+          worst.stallFrac < 0.12, ("%.0f%%"):format(worst.stallFrac * 100))
+    local net = PS._net()
+    check("... the buffer is sized from the gaps the updates actually came at",
+          net.n > 0 and net.mean > 0.07 and net.mean < 0.14 and net.dev > 0.005, ("%.3f +/- %.3f over %d"):format(net.mean, net.dev, net.n))
+
+    -- GHOSTS (REPORTED, 4 Dec 2026: "he's seeing stuff where it isn't"): the
+    -- host hides a thing mid-glide (rented, sold, bagged) - the guest stops
+    -- drawing it then and there; one put at the world's origin (out for rent)
+    -- is let go.
+    PS.reset()
+    local root = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = 500, Y = 0, Z = 90 },
+        RelativeRotation = { Pitch = 0, Yaw = 0, Roll = 0 }, flushes = 0 })
+    root.SetAbsolute = function(self) self.flushes = self.flushes + 1 end
+    local g = H.obj("videotape_C", { RootComponent = root, bHidden = false })
+    local gp = UE.pathOf(g)
+    PS._track(gp, 500, 0, 90, 0, 0, 0, 200.0)
+    root.RelativeLocation = { X = 540, Y = 0, Z = 90 }
+    PS._frame(200.1)
+    PS._frame(200.2)
+    local mid = root.RelativeLocation.X
+    g.bHidden = true
+    local fl = root.flushes
+    PS._frame(200.25)
+    PS._frame(200.3)
+    check("a thing the host hides mid-glide (rented, sold, bagged) is no longer drawn by the glide",
+          PS._tracked()[gp] == nil and root.flushes == fl and root.RelativeLocation.X == mid,
+          ("%s flushes+%d"):format(tostring(PS._tracked()[gp] ~= nil), root.flushes - fl))
+    g.bHidden = false
+    root.RelativeLocation = { X = 500, Y = 0, Z = 90 }
+    PS._track(gp, 500, 0, 90, 0, 0, 0, 201.0)
+    root.RelativeLocation = { X = 0, Y = 0, Z = 0 }
+    fl = root.flushes
+    PS._frame(201.1)
+    check("... and one put at the world's origin (a tape out for rent) is let go where the host put it",
+          PS._tracked()[gp] == nil and root.flushes == fl and root.RelativeLocation.X == 0, tostring(root.flushes - fl))
+    -- The frame hook is a pawn's tick; with it silent, the guest's own tick
+    -- moves a glide on, so nothing is left halfway.
+    PS.reset()
+    root.RelativeLocation = { X = 500, Y = 0, Z = 90 }
+    local clock = require("prof").clock
+    local t0 = clock() / 1e6
+    PS._track(gp, 500, 0, 90, 0, 0, 0, t0)
+    root.RelativeLocation = { X = 520, Y = 0, Z = 90 }
+    PS._frame(t0)
+    PS._tracked()[gp].lastUpd = t0 - 5              -- long at rest by now
+    local hookWas = PS._on
+    fl = root.flushes
+    local fakeNow = os.clock
+    local realNow = os.clock()
+    os.clock = function() return realNow + 1.0 end   -- a second without a frame
+    PS.tickGuest(1e9)
+    os.clock = fakeNow
+    check("with no frame hook running, a glide is still finished from the guest's tick (no thing left halfway)",
+          root.flushes > fl and root.RelativeLocation.X == 520, ("%s flushes+%d"):format(tostring(root.RelativeLocation.X), root.flushes - fl))
+    PS._on = hookWas
+    PS.reset()
+    H.theWorld.NetDriver.ServerConnection = conn
 end)()
 
 -- REPORTED (3 Dec 2026, a new store with the tutorial on, the host with a
