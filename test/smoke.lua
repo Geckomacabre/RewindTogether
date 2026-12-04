@@ -10129,6 +10129,30 @@ QM.reset()
 Q.quests = {}
 QM.tickGuest(300)
 check("no list from the host yet: nothing spawned", #Q.quests == 0)
+-- A marker the guest's actor list never shows (a lookup that misses it) is
+-- not spawned again every half second without end.
+QM.reset()
+Q.quests = {}
+local realFind = UE.findAll
+local made = 0
+local realGs = UE.GetGameplayStatics
+UE.GetGameplayStatics = function()
+    local g = realGs()
+    local begin = g.BeginDeferredActorSpawnFromClass
+    g.BeginDeferredActorSpawnFromClass = function(...) made = made + 1 return begin(...) end
+    return g
+end
+UE.findAll = function(short) if short == "Quest_Base_C" then return {} end return realFind(short) end
+QM._onMarks(hostMsg)
+for i = 1, 12 do QM.tickGuest(400 + i) end
+check("a marker its lookup never finds is spawned a few times at most, not forever", made >= 1 and made <= 3, tostring(made))
+UE.findAll, UE.GetGameplayStatics = realFind, realGs
+for _, q in ipairs(Q.quests) do q.__dead = true end
+QM.reset()
+Q.quests = {}
+-- The class is registered for ue.lua's lookups (the host has only its subclasses).
+QM.init()
+check("Quest_Base_C is known to ue.lua's actor lists after init", UE.classKnown("Quest_Base_C"))
 -- Reset destroys what this mod spawned.
 QM._onMarks(hostMsg)
 QM.tickGuest(301)

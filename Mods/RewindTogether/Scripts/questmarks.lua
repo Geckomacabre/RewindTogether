@@ -55,6 +55,7 @@ local TICK       = 0.5      -- s: host looks, guest reconciles
 local AGAIN      = 5.0      -- s: the host sends the list anyway
 local MAX_MARKS  = 16
 local SAME       = 20.0     -- cm: a marker within this of a wanted place is that place's
+local MAX_SPAWNS = 3        -- per wanted place: a marker that does not show up is not spawned forever
 
 local stats = { sent = 0, received = 0, spawned = 0, removed = 0, hidden = 0 }
 -- host
@@ -62,6 +63,7 @@ local nextHost, lastSig, lastSent = 0, nil, -1e9
 -- guest
 local want = nil            -- { {x, y, z}, ... } from the host, newest
 local mine = {}             -- path of a marker actor we spawned -> { x, y, z }
+local spawns = {}           -- "x;y;z" of a wanted place -> markers spawned for it
 local nextGuest = 0
 
 local function vecOf(v)
@@ -149,6 +151,12 @@ local function reconcile()
     local quests = UE.findAll(QUEST_C) or {}
     local wanted = want or {}
     local covered = {}
+    -- Only the places still wanted keep their spawn count.
+    local keys = {}
+    for i, w in ipairs(wanted) do keys[i] = ("%d;%d;%d"):format(w.x, w.y, w.z) end
+    local kept = {}
+    for _, k in ipairs(keys) do kept[k] = spawns[k] end
+    spawns = kept
     local alive = {}
     for _, q in ipairs(quests) do
         if UE.alive(q) then
@@ -178,7 +186,8 @@ local function reconcile()
     -- Ours that are gone by themselves are forgotten.
     for path in pairs(mine) do if not alive[path] then mine[path] = nil end end
     for i, w in ipairs(wanted) do
-        if not covered[i] then
+        if not covered[i] and (spawns[keys[i]] or 0) < MAX_SPAWNS then
+            spawns[keys[i]] = (spawns[keys[i]] or 0) + 1
             local ran, a = Safety.guard(OP_SPAWN, spawnMarker, w)
             if ran and a then
                 local path = UE.pathOf(a)
@@ -207,10 +216,13 @@ function QM.reset()
         end
     end
     nextHost, lastSig, lastSent = 0, nil, -1e9
-    want, mine, nextGuest = nil, {}, 0
+    want, mine, spawns, nextGuest = nil, {}, {}, 0
 end
 
 function QM.init()
+    -- A short name ue.lua does not know is learned from a live object of
+    -- exactly that class - and the host has only subclasses of it.
+    UE.knowClass(QUEST_C, QUEST_PATH, true)
     Chan.on(MSG, function(f) Log.guard("the host's quest markers", onMarks, f) end)
 end
 
