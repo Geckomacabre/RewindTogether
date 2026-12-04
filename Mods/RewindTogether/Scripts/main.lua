@@ -425,6 +425,7 @@ local function tick()
             StaffBook.reset()
             Calendar.reset()
             Repairs.reset()
+            require("tapeart").reset()
             Bodies.reset()
             Character.reset()
             CarrySync.reset()
@@ -434,6 +435,8 @@ local function tick()
             require("hostguard").reset()
             require("remotefx").reset()
             require("tutorials").reset()
+            require("questmarks").reset()
+            require("doors").reset()
             require("storeedits").reset()
             require("achievements").reset()
             require("savecarry").reset()
@@ -516,6 +519,9 @@ local function tick()
     phase("Calendar.tickGuest") Calendar.tickGuest(now)
     -- The repair desk and the console rental (repairs.lua).
     phase("Repairs.tickGuest") Repairs.tickGuest(now)
+    -- Holographic tapes and game cartridges on the material their product
+    -- asks for, not the one built before it arrived (tapeart.lua).
+    phase("TapeArt.tickGuest") require("tapeart").tickGuest(now)
     -- A conversation the host stopped saying closes (talksync.lua).
     phase("TalkSync.tickGuest") TalkSync.tickGuest()
 
@@ -534,6 +540,10 @@ local function tick()
     phase("HostGuard.tickGuest") require("hostguard").tickGuest(now)
     -- The host's tutorial popups and quest list, on this screen (tutorials.lua).
     phase("Tutorials.tickGuest") require("tutorials").tickGuest(now)
+    -- The quests' "go here" markers (a phone reservation's tape) (questmarks.lua).
+    phase("QuestMarks.tickGuest") require("questmarks").tickGuest(now)
+    -- The end-of-day summary's buttons, clicked here, to the host (dayend.lua).
+    phase("DayEnd.tickGuest") require("dayend").tickGuest(now)
 
     if UE.IsServer() then
         phase("World.tickHost") World.tickHost(now)
@@ -561,6 +571,9 @@ local function tick()
         phase("HostGuard.tickHost") require("hostguard").tickHost(now)
         -- A popup a guest caused goes to that guest; the quest list to all.
         phase("Tutorials.tickHost") require("tutorials").tickHost(now)
+        phase("QuestMarks.tickHost") require("questmarks").tickHost(now)
+        -- Every door open or shut, usable or not, as here (doors.lua).
+        phase("Doors.tickHost") require("doors").tickHost(now)
         -- What a guest's own action earned, on its Steam account too.
         phase("Achievements.tick") require("achievements").tick(now)
         phase("SaveCarry.tick") require("savecarry").tick(now)
@@ -696,6 +709,8 @@ local function start()
     require("propsmooth").init(Config)
     require("hostguard").init()
     require("tutorials").init(Config)
+    require("questmarks").init()
+    require("doors").init()
     require("storeedits").init()
     require("achievements").init()
     World.init()

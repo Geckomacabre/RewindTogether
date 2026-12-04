@@ -122,6 +122,9 @@ local ACTIONS = {
     -- since 1.9.6: Yaw = 100 + change x 100). The host adds it to its own
     -- level, so two players' scoops add up (F19). 17 stays for an older guest.
     [26] = { label = "the popcorn level changed", special = "concDelta" },
+    -- Not a key: a button of the end-of-day summary clicked on the guest's
+    -- screen (dayend.lua: X which, Y the page it was on).
+    [27] = { label = "a button of the end-of-day summary", special = "dayButton" },
 }
 
 -- Machines whose clicks stay on the guest's screen although they are worked
@@ -791,7 +794,8 @@ end
 --- four seconds in the game makes the front door usable again (OpenSign's
 --- delayed "Store Open Status change"), so a guest shutting it would start a
 --- SECOND end of the day on the host: another +100 XP and a second summary
---- over the first. Guests wait for the next day.
+--- over the first. A guest's presses wait for the next day - which a guest
+--- can start itself, from its copy of the summary (dayend.lua, action 27).
 local function dayIsOver()
     local gm = UE.GetGameMode()
     local w = UE.valid(gm) and UE.TryGet(gm, "End of Day Interface") or nil
@@ -1243,6 +1247,10 @@ local function replay(pc, code, loc, rot)
     if action.special == "calendarClaim" then return require("calendar").onGuest(pc, pawn, loc, rot) end
     if action.special == "repairDone" then return require("repairs").onGuest(pc, pawn, loc, rot) end
     if action.special == "scrollStack" then return require("carrysync").onGuestScroll(pc, pawn, rot, asGuest) end
+    -- The summary's Continue and New Day: a guest may move the day on too
+    -- (1.9.6 report). Only while the summary is up; dayend.lua applies the
+    -- game's own rule (the host's page, the button enabled there).
+    if action.special == "dayButton" then return require("dayend").onGuest(pc, loc, asGuest) end
     if dayIsOver() then
         Log.debug("ignored a guest's %s: the day is over on the host", action.label)
         return
@@ -1312,10 +1320,13 @@ local function replay(pc, code, loc, rot)
     -- A click with something in hand: noted, with the requests near it.
     local held = (code == 1 or code == 2) and shortName(UE.TryGet(pawn, "Object Hold")) or nil
     local zonesBefore = held and zoneStates(lent) or nil
+    -- A door clicked: its state before and after, for the log (doors.lua).
+    local door = {}
     local ok, swaps, err = asGuest(pc, function()
         pawn["Look At Test"](pawn)
         local at = UE.TryGet(pawn, "ref Object Look At")
         lookedAt = UE.alive(at) and UE.ClassNameOf(at) or nil
+        if lookedAt and lookedAt:find("^Door") then door.obj, door.before = at, UE.TryGet(at, "Open") end
         if held then
             local comp = UE.TryGet(pawn, "ref Componant Look At")
             lookedComp = UE.valid(comp) and UE.ClassNameOf(comp) or nil
@@ -1329,6 +1340,7 @@ local function replay(pc, code, loc, rot)
         -- (machines.lua). Before the pawn, as the input stack orders them.
         if code == 1 then require("machines").pressed(pc, pawn) end
         pawn[action.event](pawn, {}, 0.0, 0.0, nil)
+        if door.obj then door.after, door.obj = UE.TryGet(door.obj, "Open"), nil end
         -- Do not leave an outline on the host's screen for what the guest
         -- was looking at.
         pcall(function() pawn["Trace from Camera Stop looking At"](pawn, true, true) end)
@@ -1337,6 +1349,10 @@ local function replay(pc, code, loc, rot)
     -- The flyers' tutorial popup comes after its Delays (Quest_AccessFlyers
     -- @1126), outside this window: tutorials.lua sends it to this guest.
     if lookedAt == "Flyers-Stack_C" then require("tutorials").noteCause(pc, "flyers") end
+    if door.before ~= nil then
+        Log.info("guest actions: %s's click on the %s (open: %s -> %s)", UE.PlayerNameOf(pc) or "a guest",
+                 lookedAt, tostring(door.before), tostring(door.after))
+    end
     if held then
         noteHandClick({ at = os.clock(), label = action.label, held = held, look = lookedAt, comp = lookedComp,
                         heldAfter = shortName(UE.TryGet(pawn, "Object Hold")),

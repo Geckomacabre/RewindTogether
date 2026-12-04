@@ -46,6 +46,7 @@ local P = {
     console  = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Console-Base.ConsoleRental_Console-Base_C",
     mat      = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Mat.ConsoleRental_Mat_C",
     till     = "/Game/VideoStore/asset/prop/CheckOut/MembershipMachine.MembershipMachine_C",
+    door     = "/Game/VideoStore/asset/prop/Door/Door.Door_C",
 }
 
 -- { class path, function, argument kinds } - "b" bool, "n" number. The
@@ -123,6 +124,33 @@ local LIST = {
     { P.till,     "sfx - Play Bell sound",                  "" },
     { P.rewinder, "Door Close Event - Start Rewinding",     "", nil, audio = "Audio_Rewinding" },
     { P.rewinder, "Stop Rewinding",                         "", nil, audio = "Audio_Door", sound = "sfx - Insert Tape" },
+    --[[
+        THE DOORS. REPORTED (1.9.6, the player on a guest): "the back door
+        doesn't open on the friend's side for the tape dealer on Tuesdays and
+        Thursdays". The dealer's visit is the host's BlackMarket_C: "Slightly
+        open the door" calls its Back Door Reference's Toggle Door(true, 25)
+        and Knock (bp/BlackMarket.txt @4579-@4625), "Force Close Door"
+        Toggle Door(false, 0) (@3061), and "Toggle Door Interaction" makes it
+        usable (Set Interactable, @2976). A door swings by a timer of its own
+        turning its DoorAnchor component (Door_C Toggle Door @3061 -> Tick for
+        door rotation -> Set Door Angle @395), with its own open, creak and
+        close sounds (SFX - Open / Move / Close) - none of which the engine
+        replicates, and nothing sent it: every door (the back door, the front
+        door a customer opens, a door a guest opened through the host) moved
+        on the host's screen only. Toggle Door is the door's own: called with
+        the host's two values on the guest's copy, the guest's door swings the
+        same way with its own sounds, and a door already where it is asked to
+        be does nothing (@3061). Knock is the dealer's knock (PlaySoundAtLocation
+        at the door). Doors that change by being bought (the coiling back-alley
+        door) are worldsync's.
+    ]]
+    { P.door,     "Toggle Door",                            "bn" },
+    { P.door,     "Knock",                                  "" },
+    { P.door,     "Set Interactable",                       "b" },
+    -- The front door's "close the store" prompt (Weather Day Shift End Event
+    -- / Reset Door UI, bp/Door_FrontDoor.txt @1132 @1516): a guest's copy is
+    -- never bound to the weather and never shows it (doors.lua).
+    { P.door,     "Toggle 3D Widget",                       "b" },
 }
 -- Components watched by class: { name, "rel" | "world" }. A "world" one is
 -- read and put by its world place (its parent changes on the way).
@@ -518,6 +546,62 @@ local function applyPart(k, cls, at, st)
     stats.played = stats.played + 1
 end
 
+--[[
+    WHERE THE CASE'S TAPE GOES. REPORTED (1.9.6, the player on a guest): "he
+    doesn't see the tape when doing the return desk rewinds". The tape case
+    (videotape_FullDetail_C) flies its tape into the rewinder and back along
+    "End Animation for Tape" (Move Tape to Rewind / Out of Rewind / in box,
+    bp/videotape_FullDetail.txt @6099-@6712; the Timeline's every frame,
+    @3654-@4939). That transform is an ExposeOnSpawn variable the host's drop
+    box sets at the spawn - its rewinder's "VHS Tape Location"
+    (bp/Scanner_Dropbox.txt @268-@340) - and it is not replicated: on the
+    guest's copy it is all zeros, so the replayed move flew the tape to the
+    world's origin, under the floor, whoever had put it in. The guest's copy
+    is given the same place before a move is played: its own rewinder's VHS
+    Tape Location (the nearest rewinder; the level's, where the host's is).
+]]
+local CASE_MOVES = { ["Move Tape to Rewind"] = true, ["Move Tape Out of Rewind"] = true,
+                     ["Move Tape in box"] = true }
+local REWINDER_NEAR = 400.0   -- cm: a desk's case spawns on its scanner, the rewinder beside it
+
+local function plainTransform(t)
+    local out = nil
+    pcall(function()
+        local r, l, s = t.Rotation, t.Translation, t.Scale3D
+        out = { Rotation = { X = r.X, Y = r.Y, Z = r.Z, W = r.W },
+                Translation = { X = l.X, Y = l.Y, Z = l.Z },
+                Scale3D = { X = s.X, Y = s.Y, Z = s.Z } }
+    end)
+    return out
+end
+
+--- Guest: the case's "End Animation for Tape", as the host's drop box set it.
+function Mirror._aimCase(case)
+    local at = nil
+    pcall(function() at = UE.vec(case:K2_GetActorLocation()) end)
+    if not at then return false end
+    local best, bestD = nil, REWINDER_NEAR
+    for _, r in ipairs(UE.findAll("Rewinder_C") or {}) do
+        local v = nil
+        pcall(function() v = UE.vec(r:K2_GetActorLocation()) end)
+        if v then
+            local dx, dy, dz = v.X - at.X, v.Y - at.Y, v.Z - at.Z
+            local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if d < bestD then best, bestD = r, d end
+        end
+    end
+    local slot = best and UE.TryGet(best, "VHS Tape Location") or nil
+    if not UE.valid(slot) then return false end
+    local t = nil
+    pcall(function() t = plainTransform(slot:K2_GetComponentToWorld()) end)
+    if not t then return false end
+    local ksl = UE.GetKismetSystemLibrary()
+    local ok = ksl and pcall(function() ksl:SetTransformPropertyByName(case, FName("End Animation for Tape"), t) end)
+    if not ok then ok = UE.TrySet(case, "End Animation for Tape", t) end
+    if ok then stats.aimed = (stats.aimed or 0) + 1 end
+    return ok and true or false
+end
+
 local function play(line)
     local pk, pcls, px, py, pz, pst = line:match("^p(%d+)\t([%w_%-]+)\t([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)\t(.*)$")
     if pk then
@@ -526,6 +610,9 @@ local function play(line)
     local i, cls, x, y, z, args =line:match("^(%d+)\t([%w_%-]+)\t([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)\t(.*)$")
     local e = LIST[tonumber(i or "")]
     if not (e and cls) then return end
+    -- The coiling back-alley door's own Toggle Door destroys its meshes (an
+    -- expansion bought): worldsync's, never played here (doors.lua).
+    if e[1] == P.door and cls == "Door_BackAlley_Coiling_C" then return end
     local actor = nearest(cls, { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) })
     if not actor then stats.missed = stats.missed + 1 return end
     local values, k = {}, 0
@@ -548,6 +635,13 @@ local function play(line)
         return
     end
     local fn = e[2]      -- a literal from LIST, never the message's text
+    if e[1] == P.case and CASE_MOVES[fn] then Mirror._aimCase(actor) end
+    -- A door ajar here (the dealer's crack) opened wide on the host: its
+    -- Interaction forgot the crack first (bp/Door.txt @70-@117), or this copy
+    -- would find itself open already and stay ajar (@3061).
+    if e[1] == P.door and fn == "Toggle Door" and values[1] == true and (values[2] or 0) == 0 then
+        require("doors").unhalf(actor)
+    end
     if pcall(function() actor[fn](actor, table.unpack(values, 1, #e[3])) end) then
         stats.played = stats.played + 1
     end

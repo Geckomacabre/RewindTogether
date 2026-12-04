@@ -4302,6 +4302,9 @@ check("the host sends its end-of-day summary to the guests",
       and dayMsg:find("b=0.4000", 1, true) ~= nil, tostring(dayMsg))
 check("with what the level unlocked, as the summary's unlock widgets describe it",
       dayMsg:find("u=3.0.0,0.5.0", 1, true) ~= nil, tostring(dayMsg))
+-- Given to the guest as a host from before 1.9.7 sends it: without "e" (which
+-- buttons can be clicked), the word that it takes a guest's click.
+dayMsg = dayMsg:gsub("|e=%d%d", "")
 
 -- The guest builds the same widget and fills it in.
 local made = {}
@@ -4373,7 +4376,7 @@ check("and the video-game rows too, not the designer's 999 / $9.99 (seen in the 
       mine and tostring(mine.UI_Statistic_GameRent.shown) or "no widget")
 check("what the host's summary hides is hidden here too (\"LEVEL UP!\" when nobody levelled up)",
       mine ~= nil and mine.txt_LevelUp.Visibility == 1, mine and tostring(mine.txt_LevelUp.Visibility) or "no widget")
-check("with its buttons greyed out: the next day is the host's to start",
+check("with its buttons greyed out while the host does not say it takes a guest's click (an older host)",
       mine ~= nil and mine.UX_Button_NewDay.enabled == false and mine.UX_Button_ContinueToStats.enabled == false,
       mine and tostring(mine.UX_Button_NewDay.enabled) or "no widget")
 local box = mine and mine.HorizontalBox_LevelUpUnlock
@@ -4391,6 +4394,103 @@ check("the next update fills the same widget in, it does not open another", #mad
       ("%d widget(s)"):format(#made))
 check("nor make the unlocks or the popup again", unlocksMade == 2 and #popups == 1 and box.clears == 1,
       ("%d unlock(s), %d popup(s), %d clear(s)"):format(unlocksMade, #popups, box and box.clears or -1))
+
+-- REPORTED (1.9.6, the player on a guest): "friend says he can't close the
+-- door to start the next day either". The summary's buttons are a guest's
+-- too: as usable as the host's are, and a click runs on the host as that guest.
+H.dayClicks = { inits = 0, days = 0, input = {}, sends = {}, as = {} }
+do
+local E = H.dayClicks
+local function button(on)
+    return H.obj("UX_Button_Base_C", { __isActor = false, on = on,
+        GetIsEnabled = function(self) return self.on end, SetIsEnabled = function(self, v) self.on = v end })
+end
+hostSummary.UX_Button_ContinueToStats = button(true)
+hostSummary.UX_Button_NewDay = button(false)
+hostSummary.WidgetSwitcher.SetActiveWidgetIndex = function(self, i) self.ActiveWidgetIndex = i end
+hostSummary["Init Animation XP Fct"] = function() E.inits = E.inits + 1 end
+hostSummary["Go to Next day event"] = function() E.days = E.days + 1 end
+H.theWorld.NetDriver.ServerConnection = nil
+UE.beginFrame()
+sentBefore = #sentStrings
+DayEnd.tickHost(7001)
+local withButtons = sentStrings[#sentStrings]
+check("the host says which of its summary's buttons can be clicked (Continue yes, New Day not yet)",
+      #sentStrings > sentBefore and withButtons:find("e=10", 1, true) ~= nil, tostring(withButtons))
+local wbl = H.staticObjects["/Script/UMG.Default__WidgetBlueprintLibrary"]
+wbl.SetInputMode_GameAndUIEx = function(_, _, w) E.input[#E.input + 1] = w and "ui" or "ui-nil" end
+wbl.SetInputMode_GameOnly = function() E.input[#E.input + 1] = "game" end
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE.beginFrame()
+local guestPc = UE.GetPlayerController()
+local cursorWas = guestPc and guestPc.bShowMouseCursor
+E.guestPc, E.cursorWas = guestPc, cursorWas
+if guestPc then guestPc.bShowMouseCursor = false end
+H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, withButtons)
+Chan.pump()
+check("a guest's Continue is usable as the host's is, New Day greyed as the host's is, with the mouse to click",
+      mine.UX_Button_ContinueToStats.enabled == true and mine.UX_Button_NewDay.enabled == false
+      and guestPc ~= nil and guestPc.bShowMouseCursor == true and E.input[1] == "ui",
+      ("continue %s, new day %s, cursor %s, input %s"):format(tostring(mine.UX_Button_ContinueToStats.enabled),
+      tostring(mine.UX_Button_NewDay.enabled), tostring(guestPc and guestPc.bShowMouseCursor), tostring(E.input[1])))
+local realSendAction = Chan.sendAction
+Chan.sendAction = function(code, loc, rot) E.sends[#E.sends + 1] = { code = code, x = loc.X, y = loc.Y } return 1 end
+DayEnd.tickGuest(8000)
+local evContinue = "/Game/VideoStore/core/widget/dayUI/UI_EndOfTheDay.UI_EndOfTheDay_C:Init Animation XP Fct"
+local evNewDay = "/Game/VideoStore/core/widget/dayUI/UI_EndOfTheDay.UI_EndOfTheDay_C:Go to Next day event"
+E.evContinue, E.evNewDay = evContinue, evNewDay
+H.staticObjects[evContinue] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xDA01 end })
+H.staticObjects[evNewDay] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xDA02 end })
+DayEnd.tickGuest(8006)
+check("the guest hooks the two events the summary's buttons run (Blueprint events of the widget)",
+      H.hooks[evContinue] ~= nil and H.hooks[evNewDay] ~= nil)
+H.hooks[evContinue]({ get = function() return mine end })
+H.hooks[evContinue]({ get = function() return mine end })
+check("a guest's Continue goes to the host once, as action 27 from page 0",
+      #E.sends == 1 and E.sends[1].code == 27 and E.sends[1].x == 1 and E.sends[1].y == 0,
+      ("%d send(s), code %s x %s y %s"):format(#E.sends, tostring(E.sends[1] and E.sends[1].code),
+      tostring(E.sends[1] and E.sends[1].x), tostring(E.sends[1] and E.sends[1].y)))
+local otherWidget = summaryWidget()
+H.hooks[evNewDay]({ get = function() return otherWidget end })
+check("and a summary not the host's copy sends nothing", #E.sends == 1, ("%d send(s)"):format(#E.sends))
+Chan.sendAction = realSendAction
+
+-- HOST: the click, as the game's own Accept rule has it (bp/UI_EndOfTheDay
+-- @1535-@1887): only the button of the page the host's summary is on, only
+-- while it is enabled there.
+H.theWorld.NetDriver.ServerConnection = nil
+UE.beginFrame()
+local function asGuest(pc, fn) E.as[#E.as + 1] = pc local ok, err = pcall(fn) return ok, 0, err end
+local ranContinue = DayEnd.onGuest(rpcGuestPC, { X = 1, Y = 0, Z = 0 }, asGuest)
+check("the host runs a guest's Continue on its own summary, as that guest: the XP page and its count",
+      ranContinue == true and hostSummary.WidgetSwitcher.ActiveWidgetIndex == 1 and E.inits == 1
+      and E.as[1] == rpcGuestPC, ("ran %s, page %s, %d XP count(s)"):format(tostring(ranContinue),
+      tostring(hostSummary.WidgetSwitcher.ActiveWidgetIndex), E.inits))
+local again = DayEnd.onGuest(rpcGuestPC, { X = 1, Y = 0, Z = 0 }, asGuest)
+check("a second Continue (two players, or a late one) does not move it on twice",
+      again == false and hostSummary.WidgetSwitcher.ActiveWidgetIndex == 1 and E.inits == 1,
+      ("ran %s, page %s"):format(tostring(again), tostring(hostSummary.WidgetSwitcher.ActiveWidgetIndex)))
+local early = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest)
+check("New Day before the XP has counted up (its button not yet enabled on the host) does nothing",
+      early == false and E.days == 0, tostring(early))
+hostSummary.UX_Button_NewDay.on = true       -- Unlock Button Continue (@6793)
+local stale = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 0, Z = 0 }, asGuest)
+check("a New Day clicked from another page than the host's is not taken for this one", stale == false and E.days == 0,
+      tostring(stale))
+local newDay = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest)
+check("a guest starts the next day on the host: the button greyed, the game's Go to Next day event - as the host's (its morning popups stay the host's)",
+      newDay == true and E.days == 1 and hostSummary.UX_Button_NewDay.on == false and #E.as == 1,
+      ("ran %s, %d new day(s)"):format(tostring(newDay), E.days))
+check("and only once", DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest) == false and E.days == 1)
+hostSummary.IsInViewport = function() return false end
+check("with no summary up on the host a summary click is ignored",
+      DayEnd.onGuest(rpcGuestPC, { X = 1, Y = 0, Z = 0 }, asGuest) == false and E.inits == 1)
+hostSummary.IsInViewport = function() return true end
+hostSummary.WidgetSwitcher.ActiveWidgetIndex = 0
+hostSummary.UX_Button_ContinueToStats, hostSummary.UX_Button_NewDay = nil, nil
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE.beginFrame()
+end
 
 -- The host starts the next day.
 H.theWorld.NetDriver.ServerConnection = nil
@@ -4416,6 +4516,12 @@ local b = made[2]
 check("the guest's summary closes the game's way and the new-day banner plays",
       mine ~= nil and mine.closed == true and b ~= nil and b.animated == true
       and b.txt_day.Text:ToString() == "Saturday 13", b and tostring(b.animated) or "no banner")
+check("and the guest's mouse is given back to the game",
+      H.dayClicks.guestPc ~= nil and H.dayClicks.guestPc.bShowMouseCursor == false and H.dayClicks.input[#H.dayClicks.input] == "game",
+      ("cursor %s, input %s"):format(tostring(H.dayClicks.guestPc and H.dayClicks.guestPc.bShowMouseCursor), tostring(H.dayClicks.input[#H.dayClicks.input])))
+if H.dayClicks.guestPc then H.dayClicks.guestPc.bShowMouseCursor = H.dayClicks.cursorWas end
+H.staticObjects[H.dayClicks.evContinue], H.staticObjects[H.dayClicks.evNewDay] = nil, nil
+H.dayClicks = nil
 
 -- REPORTED (16 Oct 2026): from day 2 on the guest woke up in the store. The
 -- morning puts only the host at the start zone; once the host is there, the
@@ -7646,6 +7752,66 @@ check("the rewinder's sounds play on the guest's rewinder - the sound only, neve
       H.snd.log[1] == "rewinding play" and H.snd.log[2] == "door sound insert" and H.snd.log[3] == "door play"
       and #H.snd.log == 3, table.concat(H.snd.log, " | "))
 UE.findAll = H.snd.findAll
+-- REPORTED (1.9.6): "he doesn't see the tape when doing the return desk
+-- rewinds". The case's move flies its tape along "End Animation for Tape",
+-- set only at the host's spawn (ExposeOnSpawn, not replicated): zeros on a
+-- guest, so the tape went to the world's origin. The guest's copy is given
+-- its own rewinder's VHS Tape Location before the move is played.
+H.rw = { order = {}, set = {} }
+H.rw.slotT = { Rotation = { X = 0, Y = 0, Z = 0.7071, W = 0.7071 }, Translation = { X = 1951, Y = 12, Z = 104 },
+               Scale3D = { X = 1, Y = 1, Z = 1 } }
+H.rw.rewinder = H.obj("Rewinder_C", { K2_GetActorLocation = function() return { X = 1950, Y = 0, Z = 90 } end,
+    ["VHS Tape Location"] = H.obj("SceneComponent", { __isActor = false,
+        K2_GetComponentToWorld = function() return H.rw.slotT end }) })
+H.rw.farRewinder = H.obj("Rewinder_C", { K2_GetActorLocation = function() return { X = 9000, Y = 0, Z = 90 } end,
+    ["VHS Tape Location"] = H.obj("SceneComponent", { __isActor = false,
+        K2_GetComponentToWorld = function() return { Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
+            Translation = { X = 9000, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } } end }) })
+H.rw.case = H.obj("videotape_FullDetail_C", { K2_GetActorLocation = function() return { X = 1883, Y = 0, Z = 95 } end,
+    ["End Animation for Tape"] = { Translation = { X = 0, Y = 0, Z = 0 } } })
+for _, fn in ipairs({ "Move Tape to Rewind", "Move Tape Out of Rewind", "Move Tape in box" }) do
+    H.rw.case[fn] = function(self)
+        H.rw.order[#H.rw.order + 1] = fn .. " to " .. tostring(self["End Animation for Tape"].Translation.X)
+    end
+end
+H.rw.ksl = H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"]
+H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = H.obj("KismetSystemLibrary", { __isActor = false,
+    SetTransformPropertyByName = function(_, obj, name, t)
+        if not (type(name) == "table" and name.__fname) then error("not an FName") end
+        obj[name:ToString()] = t
+        H.rw.set[#H.rw.set + 1] = name:ToString()
+    end })
+UE._resetLookups()
+H.rw.findAll = UE.findAll
+UE.findAll = function(short)
+    if short == "Rewinder_C" then return { H.rw.farRewinder, H.rw.rewinder } end
+    if short == "videotape_FullDetail_C" then return { H.rw.case } end
+    return H.rw.findAll(short)
+end
+Mirror._play("7	videotape_FullDetail_C	1883.0,0.0,95.0	")
+check("the guest's tape case is given its own rewinder's slot before the move into the rewinder is played",
+      H.rw.order[1] == "Move Tape to Rewind to 1951" and H.rw.set[1] == "End Animation for Tape"
+      and H.rw.case["End Animation for Tape"].Rotation.W == 0.7071, table.concat(H.rw.order, " | "))
+Mirror._play("8	videotape_FullDetail_C	1883.0,0.0,95.0	")
+Mirror._play("9	videotape_FullDetail_C	1883.0,0.0,95.0	")
+check("... and so are the move out of the rewinder and back into the case (never the world's origin)",
+      H.rw.order[2] == "Move Tape Out of Rewind to 1951" and H.rw.order[3] == "Move Tape in box to 1951",
+      table.concat(H.rw.order, " | "))
+-- No rewinder near the case: the move still plays, nothing is invented.
+H.rw.case2 = H.obj("videotape_FullDetail_C", { K2_GetActorLocation = function() return { X = 5000, Y = 5000, Z = 95 } end,
+    ["End Animation for Tape"] = { Translation = { X = 7, Y = 0, Z = 0 } } })
+H.rw.case2["Move Tape to Rewind"] = function(self) H.rw.order[#H.rw.order + 1] = "far " .. self["End Animation for Tape"].Translation.X end
+UE.findAll = function(short)
+    if short == "Rewinder_C" then return { H.rw.farRewinder, H.rw.rewinder } end
+    if short == "videotape_FullDetail_C" then return { H.rw.case2 } end
+    return H.rw.findAll(short)
+end
+Mirror._play("7	videotape_FullDetail_C	5000.0,5000.0,95.0	")
+check("a case with no rewinder near keeps what it has (the move still plays)", H.rw.order[4] == "far 7",
+      table.concat(H.rw.order, " | "))
+UE.findAll = H.rw.findAll
+H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = H.rw.ksl
+UE._resetLookups()
 -- REPORTED (17 Nov 2026): "the guest game doesn't have the reserved stickers".
 -- MEASURED: the host showed it on four tapes, a guest who joined later on two.
 -- The host sends where its reserved / for-sale tapes stand; the guest puts
@@ -10484,6 +10650,409 @@ end
     Chan.broadcast = was.broadcast
     Budget.setClock(function() return 0 end)
 end)()
+do
+print("\n-- holographic tapes and game cartridges on a guest (tapeart.lua) --")
+-- A guest's tape is spawned by replication: its construction script picks the
+-- material on rarity 0 (bp/Cartridge_Base.txt @556) before Product Structure
+-- lands; a game cartridge's Create Materials runs on genre 0 (-> black).
+local TapeArt = require("tapeart")
+local T = { real = { findAll = UE.findAll, isClient = UE.IsClient, load = UE.load }, list = {}, client = true }
+local B, BX, GD = "BaseStructure_2_FBB12C464AE570CAFD12ED8506160683", "BoxData_25_B5A798DA4F509BDCCF4B189171C1DA10",
+                  "GameData_34_BCBD34374FEBA7FBF4BCDAA8AD713241"
+local SKUF, RARF = "SKU_26_C5F25F4E49D05A4DEC2DEEAE5AEE5876", "Rarityoftheprint_21_2CE41A2E4CFBE62E26CA5AA1867213B8"
+local GEN, HOL = "Genre_39_8F38DC364314469FC08A2AB858AC3CF8", "ColorCartridgeHolo_46_BFAE8900401A1796312A22A78236D572"
+local VHS = "/Game/VideoStore/core/shader/VHS/M_VHS_Master.M_VHS_Master"
+local HOLO = "/Game/VideoStore/core/shader/VHS/M_VHS_Master-Holographic.M_VHS_Master-Holographic"
+local BLACK = "/Engine/EngineDebugMaterials/BlackUnlitMaterial.BlackUnlitMaterial"
+local SAGA_GREEN = "/Game/VideoStore/asset/textures/T_SAGA_A_01/MI_SAGA_Green.MI_SAGA_Green"
+local SAGA_COVER = "/Game/VideoStore/core/shader/VideoGame/MI_VideoGame_Master_Saga.MI_VideoGame_Master_Saga"
+local GENERIC_COVER = "/Game/VideoStore/core/shader/VideoGame/M_VideoGame_Master.M_VideoGame_Master"
+T.assets, T.loads = {}, 0
+local function asset(path)
+    if not T.assets[path] then
+        T.assets[path] = H.obj("Material", { __isActor = false })
+        T.assets[path].GetFullName = function() return "Material " .. path end
+    end
+    return T.assets[path]
+end
+local function mid(parentPath)
+    return H.obj("MaterialInstanceDynamic", { __isActor = false, Parent = parentPath and asset(parentPath) or nil })
+end
+local function tape(cls, product, mats)
+    local t = H.obj(cls, mats or {})
+    t["Product Structure"] = product
+    t.made, t.applied = {}, 0
+    t.Mesh = H.obj("StaticMeshComponent", { __isActor = false,
+        CreateDynamicMaterialInstance = function(_, slot, par, name)
+            if not (type(name) == "table" and name.__fname and name:ToString() == "None") then error("named MID") end
+            local m = H.obj("MaterialInstanceDynamic", { __isActor = false, Parent = par })
+            t.made[#t.made + 1] = { slot = slot, mat = m }
+            return m
+        end })
+    t["Apply Material"] = function(self) self.applied = self.applied + 1 end
+    T.list[#T.list + 1] = t
+    return t
+end
+local function film(sku, rarity) return { [B] = { [RARF] = rarity, [BX] = { [SKUF] = sku } } } end
+local function game(sku, genre, holo) return { [B] = { [GD] = { [SKUF] = sku, [GEN] = genre, [HOL] = holo } } } end
+UE.findAll = function(short) if short == "Cartridge_Base_C" then return T.list end return T.real.findAll(short) end
+UE.IsClient = function() return T.client end
+UE.load = function(path) T.loads = T.loads + 1 return asset(path) end
+
+T.holo  = tape("videotape_C", film(4121823, 3), { Material = mid(VHS) })     -- built before rarity 3 came
+T.plain = tape("videotape_C", film(4121824, 1), { Material = mid(VHS) })
+T.good  = tape("videotape_C", film(4121825, 3), { Material = mid(HOLO) })
+T.empty = tape("videotape_C", film(0, 0), { Material = mid(VHS) })            -- Product Structure not here yet
+T.game  = tape("videogame_cartridge_C", game(9100, 2, 3),
+               { ["Material Cartridge"] = mid(BLACK), ["Material Cover"] = mid(GENERIC_COVER) })
+TapeArt.reset()
+TapeArt.tickGuest(1000)
+check("a guest's holographic tape on the plain master gets a new, unnamed holographic material on slot 0",
+      #T.holo.made == 1 and T.holo.made[1].slot == 0 and T.holo.Material == T.holo.made[1].mat
+      and T.holo.Material.Parent == asset(HOLO), ("made %d"):format(#T.holo.made))
+check("... and its own Apply Material draws the film on it", T.holo.applied == 1, tostring(T.holo.applied))
+check("a plain tape already on the plain master is left alone", #T.plain.made == 0 and T.plain.applied == 0)
+check("a holographic tape already on the holographic master is left alone", #T.good.made == 0 and T.good.applied == 0)
+check("a tape whose Product Structure has not arrived is not touched yet", #T.empty.made == 0 and T.empty.applied == 0)
+check("a game cartridge gets the host's plastic (palette 3, Saga -> MI_SAGA_Green) on slot 1 and the Saga cover on slot 2",
+      T.game["Material Cartridge"].Parent == asset(SAGA_GREEN) and T.game["Material Cover"].Parent == asset(SAGA_COVER)
+      and #T.game.made == 2 and T.game.applied == 1,
+      ("made %d, applied %d"):format(#T.game.made, T.game.applied))
+-- The data lands; a pass later the waiting tape is dressed, the fixed ones are not touched again.
+T.empty["Product Structure"] = film(4121826, 3)
+TapeArt.tickGuest(1001)
+check("once its Product Structure lands, the waiting tape is dressed holographic",
+      #T.empty.made == 1 and T.empty.Material.Parent == asset(HOLO) and T.empty.applied == 1)
+check("a tape already re-dressed is only read on the next pass (no second material)",
+      #T.holo.made == 1 and T.holo.applied == 1 and #T.game.made == 2)
+-- Genre 0 has no cartridge plastic in Create Materials: black, as on the host.
+T.g0 = tape("videogame_cartridge_C", game(9101, 0, 0), { ["Material Cartridge"] = mid(SAGA_GREEN), ["Material Cover"] = mid(GENERIC_COVER) })
+TapeArt.tickGuest(1002)
+check("a genre-0 game cartridge comes out black like the host's (Create Materials' null pick)",
+      T.g0["Material Cartridge"].Parent == asset(BLACK) and #T.g0.made == 1)
+-- A rebuild that does not take is given up after a few tries.
+T.stuck = tape("videotape_C", film(4121827, 3), { Material = mid(VHS) })
+T.stuck.Mesh.CreateDynamicMaterialInstance = function() return nil end
+for i = 1, 6 do TapeArt.tickGuest(1002 + i) end
+check("a tape that cannot be re-dressed is given up on, not retried forever", TapeArt.stats().failed >= 1)
+-- The inspect / repair-desk copies have their own Apply Material: never touched.
+T.detail = tape("videotape_FullDetail_C", film(4121829, 3), { Material = mid(VHS) })
+for i = 1, 3 do TapeArt.tickGuest(1010 + i) end
+check("an inspect or repair-desk copy of a tape (its own Apply Material) is never touched",
+      #T.detail.made == 0 and T.detail.applied == 0)
+-- The host never does any of it.
+T.client = false
+T.hostTape = tape("videotape_C", film(4121828, 3), { Material = mid(VHS) })
+TapeArt.reset()
+TapeArt.tickGuest(2000)
+check("the host does nothing (its tapes are built with their save)", #T.hostTape.made == 0 and T.hostTape.applied == 0)
+UE.findAll, UE.IsClient, UE.load = T.real.findAll, T.real.isClient, T.real.load
+TapeArt.reset()
+end
+
+do
+print("\n-- the quests' markers on a guest (questmarks.lua) --")
+-- A phone reservation's quest (Quest_Base_C) puts its "Quest Location Alert"
+-- beside the tape on the host only: quests are not replicated.
+local QM = require("questmarks")
+local Q = { real = { findAll = UE.findAll, isClient = UE.IsClient, isServer = UE.IsServer, standalone = UE.IsStandalone,
+                     gs = UE.GetGameplayStatics, world = UE.GetWorld, staticFind = UE.staticFind,
+                     broadcast = require("rpcchan").broadcast },
+            quests = {}, sent = {}, client = false }
+local Chan = require("rpcchan")
+local function alert(visible, x, y, z)
+    return H.obj("WidgetComponent", { __isActor = false, vis = visible, at = { X = x, Y = y, Z = z },
+        IsVisible = function(self) return self.vis end,
+        SetVisibility = function(self, v) self.vis = v end,
+        K2_GetComponentLocation = function(self) return self.at end })
+end
+local function quest(cls, comp)
+    local q = H.obj(cls, { ["Quest Location Alert"] = comp })
+    q.K2_DestroyActor = function(self) self.__dead = true end
+    Q.quests[#Q.quests + 1] = q
+    return q
+end
+UE.findAll = function(short)
+    if short == "Quest_Base_C" then
+        local out = {}
+        for _, q in ipairs(Q.quests) do if not q.__dead then out[#out + 1] = q end end
+        return out
+    end
+    return Q.real.findAll(short)
+end
+UE.IsClient = function() return Q.client end
+UE.IsServer = function() return not Q.client end
+UE.IsStandalone = function() return false end
+Chan.broadcast = function(t, f) Q.sent[#Q.sent + 1] = { t = t, f = f } return 1 end
+Q.cls = H.obj("BlueprintGeneratedClass", { __isActor = false })
+UE.staticFind = function(path)
+    if path == "/Game/VideoStore/core/blueprint/quest/Quest_Base.Quest_Base_C" then return Q.cls end
+    return Q.real.staticFind(path)
+end
+UE.GetWorld = function() return H.obj("World", { __isActor = false }) end
+UE.GetGameplayStatics = function() return H.obj("GameplayStatics", { __isActor = false,
+    BeginDeferredActorSpawnFromClass = function(_, _, cls, xf)
+        if cls ~= Q.cls then return nil end
+        local q = quest("Quest_Base_C", alert(false, 0, 0, 0))
+        q.replicates = true
+        q.SetReplicates = function(self, v) self.replicates = v end
+        q["Place Quest Location Alert"] = function(self, loc)
+            local c = self["Quest Location Alert"]
+            c.at, c.vis = { X = loc.X, Y = loc.Y, Z = loc.Z }, true
+        end
+        return q
+    end,
+    FinishSpawningActor = function(_, a) a.finished = true return a end }) end
+
+-- HOST: the reservation's marker beside the tape; another quest's hidden one is not sent.
+QM.reset()
+Q.res = quest("Quest-Repeatable_Phone_PickUp-Reservation_C", alert(true, 1320.4, -1610.2, 91.6))
+Q.off = quest("Quest_AccessComputer_C", alert(false, 500, 500, 100))
+QM.tickHost(100)
+local last = Q.sent[#Q.sent]
+check("the host sends the place of every visible quest marker (the reserved tape's), not the hidden ones",
+      last ~= nil and last.t == "qmarks" and last.f.n == "1" and last.f.m1 == "1320;-1610;92",
+      last and (last.f.n .. " " .. tostring(last.f.m1)) or "nothing sent")
+local before = #Q.sent
+QM.tickHost(100.6)
+check("... and not again while nothing changed (until its few-second resend)", #Q.sent == before)
+QM.tickHost(106)
+check("... but again after a few seconds, for a guest that just joined", #Q.sent == before + 1)
+
+-- GUEST: one marker of its own at that place; the guest's own local quest's marker hidden.
+Q.client = true
+local hostMsg = last.f
+Q.quests = {}
+Q.local_ = quest("Quest_AccessReturnBox_C", alert(true, 10, 10, 10))
+QM._onMarks(hostMsg)
+QM.tickGuest(200)
+local spawned = {}
+for _, q in ipairs(Q.quests) do if q.finished and not q.__dead then spawned[#spawned + 1] = q end end
+check("a guest shows the host's marker: its own Quest_Base_C there, not replicated, through Place Quest Location Alert",
+      #spawned == 1 and spawned[1].replicates == false and spawned[1]["Quest Location Alert"].vis == true
+      and spawned[1]["Quest Location Alert"].at.X == 1320 and spawned[1]["Quest Location Alert"].at.Y == -1610,
+      ("%d spawned"):format(#spawned))
+check("the guest's own local quest's marker is hidden (it is not the store's)", Q.local_["Quest Location Alert"].vis == false)
+QM.tickGuest(201)
+local count = 0
+for _, q in ipairs(Q.quests) do if q.finished and not q.__dead then count = count + 1 end end
+check("the next pass keeps the one marker (no second one at the same place)", count == 1, tostring(count))
+-- The host's tape is picked up (by anyone): its quest ends, the list empties.
+QM._onMarks({ n = "0" })
+QM.tickGuest(202)
+check("when the host's marker goes, the guest's goes too", spawned[1].__dead == true)
+-- A guest that never heard from the host does nothing.
+QM.reset()
+Q.quests = {}
+QM.tickGuest(300)
+check("no list from the host yet: nothing spawned", #Q.quests == 0)
+-- A marker the guest's actor list never shows (a lookup that misses it) is
+-- not spawned again every half second without end.
+QM.reset()
+Q.quests = {}
+local realFind = UE.findAll
+local made = 0
+local realGs = UE.GetGameplayStatics
+UE.GetGameplayStatics = function()
+    local g = realGs()
+    local begin = g.BeginDeferredActorSpawnFromClass
+    g.BeginDeferredActorSpawnFromClass = function(...) made = made + 1 return begin(...) end
+    return g
+end
+UE.findAll = function(short) if short == "Quest_Base_C" then return {} end return realFind(short) end
+QM._onMarks(hostMsg)
+for i = 1, 12 do QM.tickGuest(400 + i) end
+check("a marker its lookup never finds is spawned a few times at most, not forever", made >= 1 and made <= 3, tostring(made))
+UE.findAll, UE.GetGameplayStatics = realFind, realGs
+for _, q in ipairs(Q.quests) do q.__dead = true end
+QM.reset()
+Q.quests = {}
+-- The class is registered for ue.lua's lookups (the host has only its subclasses).
+QM.init()
+check("Quest_Base_C is known to ue.lua's actor lists after init", UE.classKnown("Quest_Base_C"))
+-- Reset destroys what this mod spawned.
+QM._onMarks(hostMsg)
+QM.tickGuest(301)
+local mark = Q.quests[#Q.quests]
+QM.reset()
+check("leaving the session removes the guest's markers", mark ~= nil and mark.__dead == true)
+UE.findAll, UE.IsClient, UE.IsServer, UE.IsStandalone = Q.real.findAll, Q.real.isClient, Q.real.isServer, Q.real.standalone
+UE.GetGameplayStatics, UE.GetWorld, UE.staticFind, Chan.broadcast = Q.real.gs, Q.real.world, Q.real.staticFind, Q.real.broadcast
+QM.reset()
+end
+
+do
+print("\n-- the doors on a guest: the dealer's back door (mirror.lua) --")
+-- BlackMarket_C opens the back door a crack and knocks (Toggle Door(true, 25),
+-- Knock) on the host only; a door's swing and sounds are its own timer's.
+local M = require("mirror")
+local Chan = require("rpcchan")
+local D = { real = { isServer = UE.IsServer, isClient = UE.IsClient, ready = Chan.isReady, broadcast = Chan.broadcast,
+                     findAll = UE.findAll }, sent = {}, calls = {} }
+local DOOR = "/Game/VideoStore/asset/prop/Door/Door.Door_C"
+for i, fn in ipairs({ "Toggle Door", "Knock", "Set Interactable" }) do
+    H.staticObjects[DOOR .. ":" .. fn] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xD000 + i end })
+end
+UE.IsServer = function() return true end
+Chan.isReady = function() return true end
+Chan.broadcast = function(t, f) D.sent[#D.sent + 1] = { t = t, f = f } return 1 end
+M.reset()
+M.tickHost(50000)
+check("the host hooks the door's Toggle Door, Knock and Set Interactable",
+      H.hooks[DOOR .. ":Toggle Door"] ~= nil and H.hooks[DOOR .. ":Knock"] ~= nil and H.hooks[DOOR .. ":Set Interactable"] ~= nil)
+local hostDoor = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 2582, Y = -2659.5, Z = -30 } end })
+local function param(v) return { get = function() return v end } end
+-- (A plain value: argOf unwraps only the real build's param userdata.)
+H.hooks[DOOR .. ":Set Interactable"](hostDoor, true)
+H.hooks[DOOR .. ":Toggle Door"](hostDoor, true, 25)
+H.hooks[DOOR .. ":Knock"](hostDoor)
+M.tickHost(50000.1)
+local lines = {}
+for _, m in ipairs(D.sent) do
+    if m.t == "anim" then for j = 1, tonumber(m.f.n) do lines[#lines + 1] = m.f["e" .. j] end end
+end
+check("the dealer's visit on the host goes to the guests: usable, open a crack (25), the knock",
+      #lines == 3 and lines[1]:find("^37\tDoor_Backstore_C\t2582.0,%-2659.5,%-30.0\t1$") ~= nil
+      and lines[2]:find("^35\tDoor_Backstore_C\t.*\t1,25$") ~= nil and lines[3]:find("^36\tDoor_Backstore_C\t") ~= nil,
+      table.concat(lines, " | "))
+-- GUEST: its own copy of the back door does it, with its own sounds.
+UE.IsServer = function() return false end
+local guestDoor = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 2582, Y = -2659.5, Z = -30 } end,
+    ["Toggle Door"] = function(_, open, angle) D.calls[#D.calls + 1] = "toggle " .. tostring(open) .. "," .. tostring(angle) end,
+    Knock = function() D.calls[#D.calls + 1] = "knock" end,
+    ["Set Interactable"] = function(_, on) D.calls[#D.calls + 1] = "interactable " .. tostring(on) end })
+local frontDoor = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 1734, Y = -784, Z = 50 } end,
+    ["Toggle Door"] = function() D.calls[#D.calls + 1] = "WRONG DOOR" end })
+UE.findAll = function(short)
+    if short == "Door_Backstore_C" then return { frontDoor, guestDoor } end
+    return D.real.findAll(short)
+end
+for _, l in ipairs(lines) do M._play(l) end
+check("the guest's back door is made usable, swings open 25 degrees and knocks, as the host's",
+      D.calls[1] == "interactable true" and D.calls[2] == "toggle true,25" and D.calls[3] == "knock" and #D.calls == 3,
+      table.concat(D.calls, " | "))
+-- The dealer leaves: Force Close Door.
+M._play("35\tDoor_Backstore_C\t2582.0,-2659.5,-30.0\t0,0")
+check("and shuts when the host's does", D.calls[4] == "toggle false,0", tostring(D.calls[4]))
+-- The coiling back-alley door's own Toggle Door destroys its meshes: never played.
+local coiling = H.obj("Door_BackAlley_Coiling_C", { K2_GetActorLocation = function() return { X = 10, Y = 10, Z = 0 } end,
+    ["Toggle Door"] = function() D.calls[#D.calls + 1] = "COILING" end })
+local realFind2 = UE.findAll
+UE.findAll = function(short)
+    if short == "Door_BackAlley_Coiling_C" then return { coiling } end
+    return realFind2(short)
+end
+M._play("35\tDoor_BackAlley_Coiling_C\t10.0,10.0,0.0\t1,0")
+check("the coiling back-alley door is never swung by a mirrored line (its Toggle Door destroys it)",
+      #D.calls == 4, table.concat(D.calls, " | "))
+UE.findAll = realFind2
+-- The front door's "close the store" prompt (Toggle 3D Widget), mirrored too.
+local frontGuest = H.obj("Door_FrontDoor_C", { K2_GetActorLocation = function() return { X = 1734, Y = -784, Z = 50 } end,
+    ["Toggle 3D Widget"] = function(_, on) D.calls[#D.calls + 1] = "prompt " .. tostring(on) end })
+UE.findAll = function(short)
+    if short == "Door_FrontDoor_C" then return { frontGuest } end
+    return realFind2(short)
+end
+M._play("38\tDoor_FrontDoor_C\t1734.0,-784.0,50.0\t1")
+check("the front door's close-the-store prompt shows on the guest when the host's does",
+      D.calls[5] == "prompt true", tostring(D.calls[5]))
+-- The dealer's crack, then the host clicks it wide open: Interaction forgets
+-- the crack (Open false) before Toggle Door(true, 0).
+local ajar = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 2582, Y = -2659.5, Z = -30 } end,
+    Open = true, ["Half Open"] = true,
+    ["Toggle Door"] = function(self, open, angle)
+        if self.Open == open then D.calls[#D.calls + 1] = "already" return end
+        D.calls[#D.calls + 1] = "wide " .. tostring(open) .. "," .. ("%g"):format(angle) self.Open = open
+    end })
+UE.findAll = function(short)
+    if short == "Door_Backstore_C" then return { ajar } end
+    return realFind2(short)
+end
+M._play("35\tDoor_Backstore_C\t2582.0,-2659.5,-30.0\t1,0")
+check("the guest's ajar back door opens wide when the host's is clicked open (not left ajar)",
+      D.calls[6] == "wide true,0" and ajar["Half Open"] == false, tostring(D.calls[6]))
+UE.findAll = realFind2
+UE.IsServer, UE.IsClient, Chan.isReady, Chan.broadcast, UE.findAll =
+    D.real.isServer, D.real.isClient, D.real.ready, D.real.broadcast, D.real.findAll
+M.reset()
+end
+
+do
+print("\n-- every door on a guest as the host's: open or shut, usable (doors.lua) --")
+-- REPORTED (1.9.6, the player on a guest): "friend says he can't close the
+-- door to start the next day". A guest's front door is never bound to the
+-- weather (its BeginPlay timer needs a GameMode): never usable, no prompt.
+-- And the host's front door stands open all day; a late guest's was shut, so
+-- its replayed click went through the host's doorway.
+local Doors = require("doors")
+local Chan = require("rpcchan")
+local R = { isServer = UE.IsServer, isClient = UE.IsClient, ready = Chan.isReady, broadcast = Chan.broadcast,
+            findAll = UE.findAll, standalone = UE.IsStandalone }
+local sent, calls = {}, {}
+local function door(cls, at, st)
+    return H.obj(cls, { K2_GetActorLocation = function() return at end,
+        Open = st.open, ["Half Open"] = st.half, Interactable = st.usable,
+        Widget3D = H.obj("WidgetComponent", { __isActor = false, IsVisible = function() return st.prompt end }),
+        GetFullName = function() return cls .. " /Game/Maps/Store." .. cls .. "_1" end,
+        ["Toggle Door"] = function(self, open, angle)
+            if self.Open == open then return end              -- @3061
+            calls[#calls + 1] = "toggle " .. tostring(open) .. "," .. ("%g"):format(angle)
+            self.Open, self["Half Open"] = open, open and angle ~= 0
+        end,
+        ["Set Interactable"] = function(self, on) calls[#calls + 1] = "usable " .. tostring(on) self.Interactable = on end,
+        ["Toggle 3D Widget"] = function(_, on) calls[#calls + 1] = "prompt " .. tostring(on) st.prompt = on end })
+end
+local hostDoors = {
+    door("Door_FrontDoor_C", { X = 1734, Y = -784, Z = 50 }, { open = true, half = false, usable = true, prompt = true }),
+    door("Door_BackAlley_Coiling_C", { X = 10, Y = 10, Z = 0 }, { open = false, half = false, usable = false, prompt = false }),
+    door("Door_Adult_C", { X = 900, Y = 900, Z = 0 }, { open = true, half = false, usable = true, prompt = false }),
+}
+UE.IsServer, UE.IsStandalone = function() return true end, function() return false end
+Chan.isReady = function() return true end
+Chan.broadcast = function(t, f) sent[#sent + 1] = { t = t, f = f } return 1 end
+UE.findAll = function(short) if short == "Door_C" then return hostDoors end return R.findAll(short) end
+Doors.reset()
+Doors.tickHost(100)
+local msg = sent[#sent]
+check("the host sends the day's doors: the front door open, usable, its prompt shown (not the coiling door, nor the adult door that opens itself)",
+      msg ~= nil and msg.t == "doors" and msg.f.n == "1" and msg.f.d1 == "1734;-784;50;1011",
+      msg and (tostring(msg.f.n) .. " " .. tostring(msg.f.d1)) or "nothing sent")
+Doors.tickHost(100.5)
+Doors.tickHost(101.2)
+check("and not again while nothing changed (a few seconds on, it does: a guest who just joined)", #sent == 1,
+      ("%d message(s)"):format(#sent))
+Doors.tickHost(106.5)
+check("every few seconds anyway", #sent == 2, ("%d message(s)"):format(#sent))
+-- GUEST: its front door was shut, unusable, no prompt.
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+local guestFront = door("Door_FrontDoor_C", { X = 1734, Y = -784, Z = 50 }, { open = false, half = false, usable = false, prompt = false })
+UE.findAll = function(short) if short == "Door_C" then return { guestFront } end return R.findAll(short) end
+Doors._onDoors(msg.f)
+check("a guest's front door is opened as the host's (its own swing), made usable, its prompt shown",
+      calls[1] == "toggle true,0" and calls[2] == "usable true" and calls[3] == "prompt true" and #calls == 3,
+      table.concat(calls, " | "))
+Doors._onDoors(msg.f)
+check("a door already as the host's is left alone", #calls == 3, table.concat(calls, " | "))
+local backGuest = door("Door_Backstore_C", { X = 2582, Y = -2660, Z = -30 }, { open = false, half = false, usable = false, prompt = false })
+UE.findAll = function(short) if short == "Door_C" then return { guestFront, backGuest } end return R.findAll(short) end
+local before = #calls
+Doors._onDoors({ n = "1", d1 = "2582;-2660;-30;1110" })
+check("a half-open door (the dealer's back door) opens the same crack, 25 degrees, and is usable",
+      calls[before + 1] == "toggle true,25" and calls[before + 2] == "usable true", table.concat(calls, " | ", before + 1))
+-- The dealer's door, ajar here, clicked wide open on the host.
+before = #calls
+Doors._onDoors({ n = "1", d1 = "2582;-2660;-30;1010" })
+check("a door ajar here opened wide on the host opens wide here too (the crack forgotten first, as Interaction does)",
+      calls[before + 1] == "toggle true,0" and backGuest["Half Open"] == false and backGuest.Open == true,
+      table.concat(calls, " | ", before + 1))
+before = #calls
+Doors._onDoors({ n = "1", d1 = "5000;5000;0;1011" })
+check("a door the guest has no copy of nearby is left (no other door is moved)", #calls == before,
+      table.concat(calls, " | ", before + 1))
+UE.IsServer, UE.IsClient, Chan.isReady, Chan.broadcast, UE.findAll, UE.IsStandalone =
+    R.isServer, R.isClient, R.ready, R.broadcast, R.findAll, R.standalone
+Doors.reset()
+end
 
 -- --------------------------------------------------------------- verdict --
 
