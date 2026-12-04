@@ -10224,6 +10224,64 @@ UE.GetGameplayStatics, UE.GetWorld, UE.staticFind, Chan.broadcast = Q.real.gs, Q
 QM.reset()
 end
 
+do
+print("\n-- the doors on a guest: the dealer's back door (mirror.lua) --")
+-- BlackMarket_C opens the back door a crack and knocks (Toggle Door(true, 25),
+-- Knock) on the host only; a door's swing and sounds are its own timer's.
+local M = require("mirror")
+local Chan = require("rpcchan")
+local D = { real = { isServer = UE.IsServer, isClient = UE.IsClient, ready = Chan.isReady, broadcast = Chan.broadcast,
+                     findAll = UE.findAll }, sent = {}, calls = {} }
+local DOOR = "/Game/VideoStore/asset/prop/Door/Door.Door_C"
+for i, fn in ipairs({ "Toggle Door", "Knock", "Set Interactable" }) do
+    H.staticObjects[DOOR .. ":" .. fn] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xD000 + i end })
+end
+UE.IsServer = function() return true end
+Chan.isReady = function() return true end
+Chan.broadcast = function(t, f) D.sent[#D.sent + 1] = { t = t, f = f } return 1 end
+M.reset()
+M.tickHost(50000)
+check("the host hooks the door's Toggle Door, Knock and Set Interactable",
+      H.hooks[DOOR .. ":Toggle Door"] ~= nil and H.hooks[DOOR .. ":Knock"] ~= nil and H.hooks[DOOR .. ":Set Interactable"] ~= nil)
+local hostDoor = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 2582, Y = -2659.5, Z = -30 } end })
+local function param(v) return { get = function() return v end } end
+-- (A plain value: argOf unwraps only the real build's param userdata.)
+H.hooks[DOOR .. ":Set Interactable"](hostDoor, true)
+H.hooks[DOOR .. ":Toggle Door"](hostDoor, true, 25)
+H.hooks[DOOR .. ":Knock"](hostDoor)
+M.tickHost(50000.1)
+local lines = {}
+for _, m in ipairs(D.sent) do
+    if m.t == "anim" then for j = 1, tonumber(m.f.n) do lines[#lines + 1] = m.f["e" .. j] end end
+end
+check("the dealer's visit on the host goes to the guests: usable, open a crack (25), the knock",
+      #lines == 3 and lines[1]:find("^37\tDoor_Backstore_C\t2582.0,%-2659.5,%-30.0\t1$") ~= nil
+      and lines[2]:find("^35\tDoor_Backstore_C\t.*\t1,25$") ~= nil and lines[3]:find("^36\tDoor_Backstore_C\t") ~= nil,
+      table.concat(lines, " | "))
+-- GUEST: its own copy of the back door does it, with its own sounds.
+UE.IsServer = function() return false end
+local guestDoor = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 2582, Y = -2659.5, Z = -30 } end,
+    ["Toggle Door"] = function(_, open, angle) D.calls[#D.calls + 1] = "toggle " .. tostring(open) .. "," .. tostring(angle) end,
+    Knock = function() D.calls[#D.calls + 1] = "knock" end,
+    ["Set Interactable"] = function(_, on) D.calls[#D.calls + 1] = "interactable " .. tostring(on) end })
+local frontDoor = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 1734, Y = -784, Z = 50 } end,
+    ["Toggle Door"] = function() D.calls[#D.calls + 1] = "WRONG DOOR" end })
+UE.findAll = function(short)
+    if short == "Door_Backstore_C" then return { frontDoor, guestDoor } end
+    return D.real.findAll(short)
+end
+for _, l in ipairs(lines) do M._play(l) end
+check("the guest's back door is made usable, swings open 25 degrees and knocks, as the host's",
+      D.calls[1] == "interactable true" and D.calls[2] == "toggle true,25" and D.calls[3] == "knock" and #D.calls == 3,
+      table.concat(D.calls, " | "))
+-- The dealer leaves: Force Close Door.
+M._play("35\tDoor_Backstore_C\t2582.0,-2659.5,-30.0\t0,0")
+check("and shuts when the host's does", D.calls[4] == "toggle false,0", tostring(D.calls[4]))
+UE.IsServer, UE.IsClient, Chan.isReady, Chan.broadcast, UE.findAll =
+    D.real.isServer, D.real.isClient, D.real.ready, D.real.broadcast, D.real.findAll
+M.reset()
+end
+
 -- --------------------------------------------------------------- verdict --
 
 print("")

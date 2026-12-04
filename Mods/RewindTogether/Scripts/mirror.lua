@@ -46,6 +46,7 @@ local P = {
     console  = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Console-Base.ConsoleRental_Console-Base_C",
     mat      = "/Game/VideoStore/asset/prop/ConsoleRental/ConsoleRental_Mat.ConsoleRental_Mat_C",
     till     = "/Game/VideoStore/asset/prop/CheckOut/MembershipMachine.MembershipMachine_C",
+    door     = "/Game/VideoStore/asset/prop/Door/Door.Door_C",
 }
 
 -- { class path, function, argument kinds } - "b" bool, "n" number. The
@@ -123,6 +124,29 @@ local LIST = {
     { P.till,     "sfx - Play Bell sound",                  "" },
     { P.rewinder, "Door Close Event - Start Rewinding",     "", nil, audio = "Audio_Rewinding" },
     { P.rewinder, "Stop Rewinding",                         "", nil, audio = "Audio_Door", sound = "sfx - Insert Tape" },
+    --[[
+        THE DOORS. REPORTED (1.9.6, the player on a guest): "the back door
+        doesn't open on the friend's side for the tape dealer on Tuesdays and
+        Thursdays". The dealer's visit is the host's BlackMarket_C: "Slightly
+        open the door" calls its Back Door Reference's Toggle Door(true, 25)
+        and Knock (bp/BlackMarket.txt @4579-@4625), "Force Close Door"
+        Toggle Door(false, 0) (@3061), and "Toggle Door Interaction" makes it
+        usable (Set Interactable, @2976). A door swings by a timer of its own
+        turning its DoorAnchor component (Door_C Toggle Door @3061 -> Tick for
+        door rotation -> Set Door Angle @395), with its own open, creak and
+        close sounds (SFX - Open / Move / Close) - none of which the engine
+        replicates, and nothing sent it: every door (the back door, the front
+        door a customer opens, a door a guest opened through the host) moved
+        on the host's screen only. Toggle Door is the door's own: called with
+        the host's two values on the guest's copy, the guest's door swings the
+        same way with its own sounds, and a door already where it is asked to
+        be does nothing (@3061). Knock is the dealer's knock (PlaySoundAtLocation
+        at the door). Doors that change by being bought (the coiling back-alley
+        door) are worldsync's.
+    ]]
+    { P.door,     "Toggle Door",                            "bn" },
+    { P.door,     "Knock",                                  "" },
+    { P.door,     "Set Interactable",                       "b" },
 }
 -- Components watched by class: { name, "rel" | "world" }. A "world" one is
 -- read and put by its world place (its parent changes on the way).
