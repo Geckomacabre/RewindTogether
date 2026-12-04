@@ -6855,6 +6855,38 @@ check("hidden ones (rented out) are not followed", hiddenMoved == false, "moved 
 H.staticObjects[TOGGLE] = savedToggle
 Thrown.reset()
 
+-- REPORTED (live, 4 Dec 2026, 1.9.6): "when we buy store furnishings he
+-- can't see them unless I interact with them". The catalogue's order turns
+-- the piece into a MovingBox and calls SetSimulatePhysics on its "MovingBox
+-- Mesh" directly (no Toggle, no hook): the root - all that replicates -
+-- stayed at the spawn point. The host now finds boxes whose mesh is loose,
+-- makes them replicate at once, and keeps the root on the mesh.
+do
+    Thrown.reset()
+    local boxMoved, patchedBox = nil, false
+    local Rep2 = require("replication")
+    local patchWas = Rep2.patchActor
+    Rep2.patchActor = function(a) patchedBox = true return true end
+    meshAt = { X = 1210, Y = -840, Z = 12 }
+    local box = H.spawn("MovingBox_C", { ["MovingBox Mesh"] = loose(),
+        RootComponent = H.obj("SceneComponent", { __isActor = false }),
+        K2_GetActorLocation = function() return { X = 1200, Y = -900, Z = 350 } end,
+        K2_SetActorLocationAndRotation = function(_, l, r) boxMoved = { l = l, r = r } return true end })
+    fakeNow = fakeNow + 5
+    UE._resetLookups()
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    fakeNow = fakeNow + 1
+    UE.beginFrame()
+    Thrown.tick(fakeNow)
+    check("a bought furniture box flying off the delivery spot is made to replicate and its root follows its mesh",
+          patchedBox and boxMoved ~= nil and boxMoved.l.X == 1210 and boxMoved.l.Z == 12,
+          ("patched=%s moved=%s"):format(tostring(patchedBox), boxMoved and tostring(boxMoved.l.X) or "no"))
+    Rep2.patchActor = patchWas
+    H.world.objects["MovingBox_C"] = nil
+    Thrown.reset()
+end
+
 -- REPORTED (2 Dec 2026, a guest: "so broken"). MEASURED: a guest's own click on
 -- a tape lying on the floor did nothing in its game - loose tapes are solid on
 -- the host (the throw's Toggle Simulate Physic) and not on a guest, whose game

@@ -107,11 +107,60 @@ local function loose(mesh)
     return not UE.valid(parent)
 end
 
+--[[
+    BOUGHT FURNITURE A GUEST NEVER SAW. REPORTED (live, 4 Dec 2026, 1.9.6):
+    "when we buy store furnishings he can't see them unless I interact with
+    them, so movie boxes etc". Read off the dump: the catalogue's order
+    (UI_Catalogue_Widget "Market - Click on Button Product Event" @40-@311)
+    turns the piece into a MovingBox at the delivery spot and calls
+    SetSimulatePhysics(true) and AddImpulse on the box's "MovingBox Mesh"
+    itself - not the box's Toggle Simulate Physic, so the hook above never
+    heard of it. The mesh left the box's root and flew off; the root, the
+    only thing that replicates, stayed at the spawn point, so every guest's
+    copy stood there, out of sight, until the host's pick-up put the root
+    back on the mesh. And a MovingBox's mesh is "MovingBox Mesh", not "Mesh":
+    follow() dropped every thrown box at its first look (found reading the
+    code), so a box thrown by anybody did not land on guests either.
+
+    So the boxes are looked at here once a second (a store has a few dozen
+    at most): one whose mesh is loose is followed like a thrown tape, and is
+    made to replicate at once if the sweep has not reached it yet.
+]]
+local BOX_CLASS = "MovingBox_C"
+local BOXES_EVERY = 1.0
+local nextBoxes = 0
+
+--- The physics mesh: a PickupActor's "Mesh", a MovingBox's "MovingBox Mesh".
+local function meshOf(a)
+    local m = UE.TryGet(a, "Mesh")
+    if UE.valid(m) then return m end
+    return UE.TryGet(a, "MovingBox Mesh")
+end
+
+local function watchBoxes(now)
+    if now < nextBoxes then return end
+    nextBoxes = now + BOXES_EVERY
+    for _, a in ipairs(UE.findAll(BOX_CLASS) or {}) do
+        if UE.alive(a) and UE.TryGet(a, "bHidden") ~= true then
+            local mesh = UE.TryGet(a, "MovingBox Mesh")
+            if UE.valid(mesh) and loose(mesh) then
+                local path = UE.pathOf(a)
+                if path and not falling[path] and count < MAX_FALLING then
+                    pcall(function() require("replication").patchActor(a) end)
+                    falling[path], count = { at = 0, quiet = 0 }, count + 1
+                    looseDirty = true
+                    stats.boxes = (stats.boxes or 0) + 1
+                end
+            end
+        end
+    end
+end
+
 local function follow(now)
     for path, f in pairs(falling) do
       if now >= f.at then
         local a = UE.findObject(path)
-        local mesh = UE.alive(a) and UE.TryGet(a, "Mesh") or nil
+        local mesh = UE.alive(a) and meshOf(a) or nil
         local root = UE.alive(a) and UE.TryGet(a, "RootComponent") or nil
         -- MEASURED: the game also drops the rented-out tapes - hidden, at the
         -- world's origin (83 of them) - with physics on. A hidden actor never
@@ -358,18 +407,19 @@ function Thrown.tick(now)
     if not UE.IsServer() or (cfg and cfg.SyncThrownThings == false) then return end
     hookAll(now)
     if looseDue(now) then Safety.guard("telling guests what lies loose (host)", hostLoose, now) end
+    Safety.guard("finding bought furniture boxes on the move (host)", watchBoxes, now)
     if count <= 0 or now < nextFollow then return end
     nextFollow = now + EVERY
     Safety.guard(OP, follow, now)
 end
 
 function Thrown.report()
-    return { ("Thrown things: %d falling now, %d moves sent to guests; loose lists %d sent, %d applied (%d made solid, %d not)")
-        :format(math.max(count, 0), stats.followed, stats.looseSent, stats.loosePasses, stats.looseOn, stats.looseOff) }
+    return { ("Thrown things: %d falling now (%d bought boxes found), %d moves sent to guests; loose lists %d sent, %d applied (%d made solid, %d not)")
+        :format(math.max(count, 0), stats.boxes or 0, stats.followed, stats.looseSent, stats.loosePasses, stats.looseOn, stats.looseOff) }
 end
 
 function Thrown.reset()
-    falling, count, nextFollow = {}, 0, 0
+    falling, count, nextFollow, nextBoxes = {}, 0, 0, 0
     looseDirty = false
     lz = { sentAt = 0, every = 0, scanAt = 0, lastN = 0, seq = 0,
            parts = {}, enabled = {}, sig = nil, appliedAt = -1e9 }
