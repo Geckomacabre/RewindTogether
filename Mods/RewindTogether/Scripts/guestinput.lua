@@ -365,39 +365,48 @@ local eventHooked, nextEventHook = {}, 0
     again misses at least one. Without the counter, by time.
 ]]
 local fired = {}             -- action code -> { frame, at } of its event's last firing
-local SAME_PRESS_S = 0.06    -- s between firings of one press, when frames cannot be counted
 
 local SAME_FRAME_S = 0.002  -- s: firings this close are the same frame's (its three sibling events)
 
 --[[
-    LET GO IN BETWEEN. With the button's own Completed event hooked too
-    (Player_Character _21 / _24, ETriggerEvent::Completed - the game's own
-    "let go"), a firing is a new press exactly when the button was let go
-    since the last press: what the game itself counts, at any frame rate. A
-    held button never fires Completed, so a long hold stays one press. At
-    a low frame rate the frame count alone could not tell a quick
-    let-go-and-press from a held button (and without a frame counter the
-    time rule split a hold at 15 fps into one press per frame). As a backstop
-    for a missed Completed, a firing after RELEASE_GAP with none in between
-    is new: a held button fires every frame.
+    ONE CLICK WAS SIX PRESSES (MEASURED LIVE, 1.9.7 integration, 4 Dec 2026):
+    one real click from the guest window - down, 90 ms, up - on the open
+    front door at closing time was replayed on the host six times: closed,
+    reopened, ... and the day did not end. Six frames of a 90 ms click.
+    (Not 1.9.6's: its frame rule below made that click one press; its "can't
+    close the door" report was the guest's door never bound - doors.lua.)
+
+    The cause: 1.9.7 counted a firing as a new press whenever the button's
+    Completed event (_21, "let go") had fired since the last press. The dump
+    names _20 Started and _21 Completed, but these hooks do not keep the
+    action's events apart - MEASURED in November, the "Started" hook fires on
+    EVERY frame the button is down - and the let-go hook fired with them: a
+    "let go" every frame, so every frame was a new press, each with its own
+    number, and the host rightly acted on each.
+
+    So the let-go event decides nothing any more (it is counted, for rt.diag:
+    `letGo`, so a live run shows how often it really fires). A firing is a
+    new press only when the button was seen up in between, by the engine's
+    own frame count: a frame with no firing at all (a held button fires every
+    frame). Without a frame counter, RELEASE_GAP with no firing. The quickest
+    clicks the frame count can tell apart are down, up, down in three frames
+    - and the cost of the rule's one blind spot (a click the very frame after
+    a let-go, at a low frame rate, merged with the one before) is a lost
+    click, never a doubled one. 1.9.6 used the same frame rule.
 ]]
-local released = {}          -- action code -> os.clock() of its last Completed
-local lastPress = {}         -- action code -> os.clock() of the last press counted
-local endHooked = {}         -- action code -> true once its Completed is hooked
-local RELEASE_GAP = 0.25     -- s without a firing: the button was let go
+local endHooked = {}         -- action code -> true once its Completed is hooked (diagnostics only)
+local RELEASE_GAP = 0.25     -- s without a firing: the button was let go (no frame counter only)
 
 local function onRelease(code, ctx)
-    if not UE.IsClient() then return end
-    local pawn = nil
-    pcall(function() pawn = ctx:get() end)
-    if not (UE.valid(pawn) and UE.sameObject(pawn, UE.GetPawn())) then return end
-    released[code] = os.clock()
+    -- Diagnostics only (see ONE CLICK WAS SIX PRESSES): never a press, never
+    -- sent, never replayed - a let-go must not reach the host's Interaction.
+    stats.letGo = (stats.letGo or 0) + 1
 end
 
 local function newPress(code)
     local now = os.clock()
     local last = fired[code]
-    -- A button's three events fire one after another in the same frame: the
+    -- A button's events fire one after another in the same frame: the
     -- second and third cost a clock read and nothing of the engine's. (Not a
     -- longer wait than that: a press is told from a held button by FRAMES, and
     -- a frame that takes long while a button is down must stay the same press.)
@@ -406,21 +415,10 @@ local function newPress(code)
     local ksl = UE.GetKismetSystemLibrary()
     if UE.valid(ksl) then pcall(function() frame = tonumber(ksl:GetFrameCount()) end) end
     fired[code] = { frame = frame, at = now }
-    if endHooked[code] then
-        -- Let go since the last press counted (even in its own frame: a tap
-        -- inside one frame): a new press, whatever the frames.
-        -- Backstop for a missed Completed: a frame without a firing (a held
-        -- button fires every frame, so a long frame while held stays one).
-        local new = lastPress[code] == nil
-            or (released[code] ~= nil and released[code] >= lastPress[code])
-            or (last ~= nil and frame ~= nil and last.frame ~= nil and frame - last.frame > 1)
-            or (last ~= nil and (frame == nil or last.frame == nil) and now - last.at > RELEASE_GAP)
-        if new then lastPress[code] = now end
-        return new
-    end
     if not last then return true end
+    -- Same frame (a sibling event after a long first one): the same press.
     if frame and last.frame then return frame - last.frame > 1 end
-    return now - last.at > SAME_PRESS_S
+    return now - last.at > RELEASE_GAP
 end
 
 local function onOwnEvent(code, ctx)
@@ -2424,9 +2422,9 @@ GuestInput._replay = replay          -- tests
 GuestInput._onPress = onPress
 GuestInput._openSkinPicker, GuestInput._hud = openSkinPicker, Hud   -- tests
 GuestInput._hookEvents = hookEvents
-GuestInput._forgetPresses = function() fired, hookSent, released, lastPress = {}, {}, {}, {} end
+GuestInput._forgetPresses = function() fired, hookSent = {}, {} end
 GuestInput._newPress = function(code) return newPress(code) end          -- tests
-GuestInput._release = function(code) released[code] = os.clock() end     -- tests: the Completed hook's effect
+GuestInput._release = function(code) onRelease(code) end     -- tests: the Completed hook firing
 GuestInput._endHooked = function(code, on) endHooked[code] = on end      -- tests
 GuestInput._tillBurst = function() tillBurstUntil = os.clock() + TILL_BURST end
 

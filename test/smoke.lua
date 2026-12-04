@@ -3247,6 +3247,91 @@ do
     end
 end
 
+-- ONE CLICK, ONE PRESS ON THE HOST (MEASURED LIVE, 1.9.7 integration): one
+-- real click from the guest window - down, 90 ms, up - on the open front
+-- door at closing time was replayed on the host SIX times (closed, opened
+-- again ...), so the day never ended. Modelled end to end: the guest's hooks
+-- fire as measured (the press hook and its two siblings on every frame the
+-- button is down, the let-go hook with them), each press goes as three
+-- copies over 0-400 ms, the host takes them off the wire. One Started on the
+-- host's pawn, the door shut, and the let-go never replayed.
+do
+    local GI = require("guestinput")
+    local KSL_PATH = "/Script/Engine.Default__KismetSystemLibrary"
+    local savedKsl = H.staticObjects[KSL_PATH]
+    local ksl = H.obj("KismetSystemLibrary", { __isActor = false })
+    local frameNo = 5000
+    ksl.GetFrameCount = function() return frameNo end
+    H.staticObjects[KSL_PATH] = ksl
+    UE._resetLookups()
+    local clockWas, pcWas = os.clock, UE.GetPlayerController
+    local t = clockWas() + 100    -- (not far ahead: later sections open windows at +1000)
+    os.clock = function() return t end
+    local door = H.obj("Door_FrontDoor_C", { Open = true,
+        K2_GetActorLocation = function() return { X = 1734, Y = -784, Z = 50 } end })
+    local savedTest = seller["Look At Test"]
+    local savedPress = seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"]
+    local savedEnd = seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_21"]
+    local wasCheckout = till["Player In Checkout Mode"]
+    till["Player In Checkout Mode"] = false
+    local started, completed = 0, 0
+    seller["Look At Test"] = function(self) self["ref Object Look At"] = door end
+    seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"] = function()
+        started = started + 1
+        door.Open = not door.Open                      -- the door's Interaction: a toggle
+    end
+    seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_21"] = function() completed = completed + 1 end
+    UE.GetPlayerController = function() return hostPC end   -- its ServerSetSpectatorLocation is the wire
+    Chan._forgetActions()
+    GI._forgetPresses(); GI._endHooked(1, true)
+    upSends = {}
+    local sentPresses, delivered = 0, 0
+    local function frame(down, letGo)
+        frameNo = frameNo + 1
+        UE.beginFrame()
+        if down then
+            -- Started (first frame) / Triggered (every frame): the hook and its siblings.
+            for k = 1, 3 do
+                t = t + 0.0003
+                if GI._newPress(1) then
+                    sentPresses = sentPresses + 1
+                    Chan.sendAction(1, { X = 1700, Y = -790, Z = 150 }, { Pitch = -5, Yaw = 2, Roll = 0 })
+                end
+            end
+            GI._release(1)                             -- the let-go hook, firing with them (measured)
+        end
+        if letGo then GI._release(1) end               -- Completed
+        Chan.pump()                                    -- the guest's copies that are due
+        while delivered < #upSends do
+            delivered = delivered + 1
+            upHook(rpcGuestPC, upSends[delivered].loc, upSends[delivered].rot)
+        end
+        Chan.pump()                                    -- the host acts
+        t = t + 1 / 60 - 0.0009
+    end
+    for _ = 1, 6 do frame(true, false) end             -- 90 ms down at 60 fps
+    frame(false, true)                                 -- up
+    for _ = 1, 30 do frame(false, false) end           -- half a second: all three copies out and in
+    check("one 90 ms click (hooks firing every frame, let-go too): ONE press sent, three copies on the wire",
+          sentPresses == 1 and #upSends == 3, ("%d press(es), %d send(s)"):format(sentPresses, #upSends))
+    check("and ONE Started on the host's pawn: the open door shut, and stays shut",
+          started == 1 and door.Open == false, ("%d Started, door open %s"):format(started, tostring(door.Open)))
+    check("the let-go is never replayed on the host (no Completed, no second Interaction)", completed == 0,
+          ("%d Completed"):format(completed))
+    seller["Look At Test"] = savedTest
+    seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"] = savedPress
+    seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_21"] = savedEnd
+    seller["ref Object Look At"] = nil
+    till["Player In Checkout Mode"] = wasCheckout
+    GI._endHooked(1, false); GI._forgetPresses()
+    Chan._forgetActions()
+    upSends = {}
+    os.clock, UE.GetPlayerController = clockWas, pcWas
+    H.staticObjects[KSL_PATH] = savedKsl
+    UE._resetLookups()
+    UE.beginFrame()
+end
+
 -- The guest's own till showing its profile screen: its clicks stay there,
 -- but leaving the till (action 7, sent from tickGuest) must still go out, and
 -- the flag (cleared only by the screen's own exit glide) is cleared with it.
@@ -11442,9 +11527,9 @@ UE.GetPlayerController, UE.GetAllPlayerControllers = pcWas, pcsWas
 end
 
 do
-    -- LOW-FPS CLICKS (guestinput "LET GO IN BETWEEN"): with the button's own
-    -- Completed event hooked, a let-go between firings makes the next firing a
-    -- new press at any frame rate, and a held button stays one press.
+    -- CLICKS AT ANY FRAME RATE (guestinput "ONE CLICK WAS SIX PRESSES"): a
+    -- firing is a new press only after a frame with none; a held button stays
+    -- one press; the let-go hook decides nothing.
     local GI = require("guestinput")
     local KSL_PATH = "/Script/Engine.Default__KismetSystemLibrary"
     local savedKsl = H.staticObjects[KSL_PATH]
@@ -11459,7 +11544,9 @@ do
         UE._resetLookups()
     end
     -- clicks: list of {held frames, frames let go}; returns presses counted.
-    local function run(fps, clicks, withEnd, frames)
+    -- `aliased`: the let-go hook fires on every held frame too (MEASURED live:
+    -- these hooks do not keep the action's events apart).
+    local function run(fps, clicks, withEnd, frames, aliased)
         useFrames(frames)
         GI._forgetPresses()
         GI._endHooked(1, withEnd)
@@ -11469,53 +11556,53 @@ do
             for _ = 1, c[1] do
                 step()
                 for k = 1, 3 do t = t + (k - 1) * 0.0005; if GI._newPress(1) then n = n + 1 end end
+                if aliased then GI._release(1) end
             end
             for i = 1, c[2] do step(); if i == 1 and withEnd then GI._release(1) end end
         end
         return n
     end
     local function rep(k, held, gap) local r = {} for i = 1, k do r[i] = { held, gap } end return r end
-    for _, fps in ipairs({ 20, 30 }) do
-        -- Quickest clicks a low frame rate shows: one frame down, the let-go
-        -- frame, down again the next frame.
-        check(("%d fps: 10 quick clicks with a let-go between each are 10 presses"):format(fps),
+    for _, fps in ipairs({ 20, 30, 60 }) do
+        -- Quickest clicks the frame count tells apart: one frame down, the
+        -- let-go frame, down again the next frame.
+        check(("%d fps: 10 quick clicks with a let-go frame between each are 10 presses"):format(fps),
               run(fps, rep(10, 1, 1), true, true) == 10, tostring(run(fps, rep(10, 1, 1), true, true)))
-        check(("%d fps: and 10 presses when the frame count cannot be read"):format(fps),
-              run(fps, rep(10, 1, 1), true, false) == 10, tostring(run(fps, rep(10, 1, 1), true, false)))
         check(("%d fps: a button held 1 s (firing every frame) is one press"):format(fps),
               run(fps, { { fps, 1 } }, true, true) == 1, tostring(run(fps, { { fps, 1 } }, true, true)))
         check(("%d fps: and one press without a frame count"):format(fps),
               run(fps, { { fps, 1 } }, true, false) == 1, tostring(run(fps, { { fps, 1 } }, true, false)))
         check(("%d fps: clicks held 3 frames each, let go 1, all counted"):format(fps),
               run(fps, rep(7, 3, 1), true, true) == 7, tostring(run(fps, rep(7, 3, 1), true, true)))
+        -- THE LIVE BUG: a let-go hook firing on every held frame made every
+        -- frame a press (one 90 ms click at ~60 fps: six on the host).
+        local held = math.max(1, math.floor(fps * 0.09 + 0.5))
+        check(("%d fps: one click held %d frames, the let-go hook firing on every frame too, is ONE press"):format(fps, held),
+              run(fps, { { held, 3 } }, true, true, true) == 1, tostring(run(fps, { { held, 3 } }, true, true, true)))
+        check(("%d fps: and one press that way without a frame count"):format(fps),
+              run(fps, { { held, 3 } }, true, false, true) == 1, tostring(run(fps, { { held, 3 } }, true, false, true)))
     end
-    -- The old time rule (no Completed hooked, no frame count) split a hold at
-    -- 15 fps into one press per frame: 67 ms frames are over its 60 ms.
-    check("without the let-go event or frames, a 15 fps hold was split (why the event is counted)",
-          run(15, { { 15, 1 } }, false, false) > 1, tostring(run(15, { { 15, 1 } }, false, false)))
-    check("with it, a 15 fps hold is one press, frames or not",
+    check("a 15 fps hold is one press, frames or not",
           run(15, { { 15, 1 } }, true, false) == 1 and run(15, { { 15, 1 } }, true, true) == 1)
-    check("and 15 fps quick clicks are all counted",
-          run(15, rep(10, 1, 1), true, false) == 10 and run(15, rep(10, 1, 1), true, true) == 10)
-    -- A missed Completed: a frame with no firing still makes a new press.
+    check("and 15 fps quick clicks (down, up, down) are all counted with frames",
+          run(15, rep(10, 1, 1), true, true) == 10)
+    -- A missed let-go: a frame with no firing still makes a new press.
     useFrames(true)
     GI._forgetPresses(); GI._endHooked(1, true)
     frameNo, t = 2000, 200; UE.beginFrame()
     local a = GI._newPress(1)
     frameNo, t = 2002, 200.1; UE.beginFrame()
     local b = GI._newPress(1)
-    check("a missed let-go: firing again after a frame without one is a new press", a and b, tostring(a) .. "/" .. tostring(b))
+    check("a frame without a firing between two firings: a new press", a and b, tostring(a) .. "/" .. tostring(b))
     -- A long frame while held (no let-go, consecutive frames) stays one press.
     frameNo, t = 2003, 200.9; UE.beginFrame()
     check("a 0.8 s frame while the button is held is not a second press", not GI._newPress(1))
-    -- A let-go in the same frame as the press does not count twice.
+    -- A let-go hook firing never makes the next frame's firing a press by itself.
     GI._forgetPresses()
     frameNo, t = 3000, 300; UE.beginFrame()
     GI._newPress(1); GI._release(1)
     frameNo, t = 3001, 300.033; UE.beginFrame()
-    check("a let-go in the press's own frame (a tap inside one frame) makes the next frame's firing new", GI._newPress(1))
-    frameNo, t = 3002, 300.066; UE.beginFrame()
-    check("and the frame after that, still held with no let-go, is the same press", not GI._newPress(1))
+    check("a let-go hook firing between two held frames is not a new press", not GI._newPress(1))
     GI._endHooked(1, false)
     GI._forgetPresses()
     os.clock = clockWas
