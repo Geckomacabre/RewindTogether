@@ -90,7 +90,7 @@ local SCAN_EVERY = 0.5      -- s between two chunks
 local CHUNK      = 40       -- tapes per chunk: ~400 tapes in ~5 s
 local MAX_TRIES  = 3        -- per tape: a rebuild that does not take is not retried forever
 
-local list, cursor, nextScan = nil, 1, 0
+local cursor, nextScan = 1, 0
 local tries = {}            -- tape path -> rebuilds attempted
 local stats = { vhs = 0, games = 0, waiting = 0, failed = 0, checked = 0 }
 local reported = 0
@@ -103,9 +103,16 @@ end
 
 local function num(v) v = tonumber(v) return v and math.floor(v + 0.5) or nil end
 
-local function isGame(a)
-    return UE.ClassNameOf(a):find("^videogame") ~= nil
-end
+-- Only the shelf tapes. The inspect, repair-desk and main-menu copies
+-- (videotape_FullDetail / _Repair-Detail / _MainMenu, videogame_FullDetail)
+-- have their own Apply Material and are spawned on this machine with their
+-- data: never touched.
+local KINDS = { videotape_C = "vhs", Cartridge_Base_C = "vhs",
+                videogame_cartridge_C = "game", videogame_cartridge_Saga_C = "game",
+                videogame_cartridge_Tenko_C = "game" }
+
+local function kindOf(a) return KINDS[UE.ClassNameOf(a)] end
+local function isGame(a) return kindOf(a) == "game" end
 
 --- The path of the parent of a material, "" for none.
 local function parentPath(mat)
@@ -114,13 +121,9 @@ local function parentPath(mat)
     return UE.pathOf(par) or ""
 end
 
-local loaded = {}
 local function parent(path)
-    local o = loaded[path]
-    if UE.valid(o) then return o end
-    o = UE.load(path)
-    if UE.valid(o) then loaded[path] = o return o end
-    return nil
+    local o = UE.load(path)       -- in memory after the first time: a lookup
+    return UE.valid(o) and o or nil
 end
 
 --- A new, unnamed dynamic material from `parentAt` on slot `slot` of the
@@ -155,6 +158,7 @@ end
 --- Look at one tape; rebuild what is on the wrong parent. Returns
 --- "ok", "wait", "fixed" or "failed".
 function TapeArt._check(a)
+    if not kindOf(a) then return "skip" end
     local want = TapeArt._wanted(a)
     if not want then return "wait" end
     local wrong = {}
@@ -178,9 +182,10 @@ function TapeArt.tickGuest(now)
     if not UE.IsClient() then return end
     if now < nextScan then return end
     nextScan = now + SCAN_EVERY
-    if not list or cursor > #list then
-        list, cursor = UE.findAll(TAPES) or {}, 1
-    end
+    -- Fetched again every chunk (never an actor kept across ticks), read on
+    -- from where the last chunk stopped.
+    local list = UE.findAll(TAPES) or {}
+    if cursor > #list then cursor = 1 end
     local last = math.min(#list, cursor + CHUNK - 1)
     for i = cursor, last do
         local a = list[i]
@@ -194,9 +199,7 @@ function TapeArt.tickGuest(now)
         end
     end
     cursor = last + 1
-    -- The list is never kept across a pass: fetched again for the next one.
     if cursor > #list then
-        list = nil
         local total = stats.vhs + stats.games
         if total ~= reported then
             reported = total
@@ -209,7 +212,7 @@ end
 function TapeArt.stats() return stats end
 
 function TapeArt.reset()
-    list, cursor, nextScan, tries, reported = nil, 1, 0, {}, 0
+    cursor, nextScan, tries, reported = 1, 0, {}, 0
     stats = { vhs = 0, games = 0, waiting = 0, failed = 0, checked = 0 }
 end
 

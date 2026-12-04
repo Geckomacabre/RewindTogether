@@ -10018,6 +10018,11 @@ T.stuck = tape("videotape_C", film(4121827, 3), { Material = mid(VHS) })
 T.stuck.Mesh.CreateDynamicMaterialInstance = function() return nil end
 for i = 1, 6 do TapeArt.tickGuest(1002 + i) end
 check("a tape that cannot be re-dressed is given up on, not retried forever", TapeArt.stats().failed >= 1)
+-- The inspect / repair-desk copies have their own Apply Material: never touched.
+T.detail = tape("videotape_FullDetail_C", film(4121829, 3), { Material = mid(VHS) })
+for i = 1, 3 do TapeArt.tickGuest(1010 + i) end
+check("an inspect or repair-desk copy of a tape (its own Apply Material) is never touched",
+      #T.detail.made == 0 and T.detail.applied == 0)
 -- The host never does any of it.
 T.client = false
 T.hostTape = tape("videotape_C", film(4121828, 3), { Material = mid(VHS) })
