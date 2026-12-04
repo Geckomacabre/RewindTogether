@@ -10028,6 +10028,113 @@ UE.findAll, UE.IsClient, UE.load = T.real.findAll, T.real.isClient, T.real.load
 TapeArt.reset()
 end
 
+do
+print("\n-- the quests' markers on a guest (questmarks.lua) --")
+-- A phone reservation's quest (Quest_Base_C) puts its "Quest Location Alert"
+-- beside the tape on the host only: quests are not replicated.
+local QM = require("questmarks")
+local Q = { real = { findAll = UE.findAll, isClient = UE.IsClient, isServer = UE.IsServer, standalone = UE.IsStandalone,
+                     gs = UE.GetGameplayStatics, world = UE.GetWorld, staticFind = UE.staticFind,
+                     broadcast = require("rpcchan").broadcast },
+            quests = {}, sent = {}, client = false }
+local Chan = require("rpcchan")
+local function alert(visible, x, y, z)
+    return H.obj("WidgetComponent", { __isActor = false, vis = visible, at = { X = x, Y = y, Z = z },
+        IsVisible = function(self) return self.vis end,
+        SetVisibility = function(self, v) self.vis = v end,
+        K2_GetComponentLocation = function(self) return self.at end })
+end
+local function quest(cls, comp)
+    local q = H.obj(cls, { ["Quest Location Alert"] = comp })
+    q.K2_DestroyActor = function(self) self.__dead = true end
+    Q.quests[#Q.quests + 1] = q
+    return q
+end
+UE.findAll = function(short)
+    if short == "Quest_Base_C" then
+        local out = {}
+        for _, q in ipairs(Q.quests) do if not q.__dead then out[#out + 1] = q end end
+        return out
+    end
+    return Q.real.findAll(short)
+end
+UE.IsClient = function() return Q.client end
+UE.IsServer = function() return not Q.client end
+UE.IsStandalone = function() return false end
+Chan.broadcast = function(t, f) Q.sent[#Q.sent + 1] = { t = t, f = f } return 1 end
+Q.cls = H.obj("BlueprintGeneratedClass", { __isActor = false })
+UE.staticFind = function(path)
+    if path == "/Game/VideoStore/core/blueprint/quest/Quest_Base.Quest_Base_C" then return Q.cls end
+    return Q.real.staticFind(path)
+end
+UE.GetWorld = function() return H.obj("World", { __isActor = false }) end
+UE.GetGameplayStatics = function() return H.obj("GameplayStatics", { __isActor = false,
+    BeginDeferredActorSpawnFromClass = function(_, _, cls, xf)
+        if cls ~= Q.cls then return nil end
+        local q = quest("Quest_Base_C", alert(false, 0, 0, 0))
+        q.replicates = true
+        q.SetReplicates = function(self, v) self.replicates = v end
+        q["Place Quest Location Alert"] = function(self, loc)
+            local c = self["Quest Location Alert"]
+            c.at, c.vis = { X = loc.X, Y = loc.Y, Z = loc.Z }, true
+        end
+        return q
+    end,
+    FinishSpawningActor = function(_, a) a.finished = true return a end }) end
+
+-- HOST: the reservation's marker beside the tape; another quest's hidden one is not sent.
+QM.reset()
+Q.res = quest("Quest-Repeatable_Phone_PickUp-Reservation_C", alert(true, 1320.4, -1610.2, 91.6))
+Q.off = quest("Quest_AccessComputer_C", alert(false, 500, 500, 100))
+QM.tickHost(100)
+local last = Q.sent[#Q.sent]
+check("the host sends the place of every visible quest marker (the reserved tape's), not the hidden ones",
+      last ~= nil and last.t == "qmarks" and last.f.n == "1" and last.f.m1 == "1320;-1610;92",
+      last and (last.f.n .. " " .. tostring(last.f.m1)) or "nothing sent")
+local before = #Q.sent
+QM.tickHost(100.6)
+check("... and not again while nothing changed (until its few-second resend)", #Q.sent == before)
+QM.tickHost(106)
+check("... but again after a few seconds, for a guest that just joined", #Q.sent == before + 1)
+
+-- GUEST: one marker of its own at that place; the guest's own local quest's marker hidden.
+Q.client = true
+local hostMsg = last.f
+Q.quests = {}
+Q.local_ = quest("Quest_AccessReturnBox_C", alert(true, 10, 10, 10))
+QM._onMarks(hostMsg)
+QM.tickGuest(200)
+local spawned = {}
+for _, q in ipairs(Q.quests) do if q.finished and not q.__dead then spawned[#spawned + 1] = q end end
+check("a guest shows the host's marker: its own Quest_Base_C there, not replicated, through Place Quest Location Alert",
+      #spawned == 1 and spawned[1].replicates == false and spawned[1]["Quest Location Alert"].vis == true
+      and spawned[1]["Quest Location Alert"].at.X == 1320 and spawned[1]["Quest Location Alert"].at.Y == -1610,
+      ("%d spawned"):format(#spawned))
+check("the guest's own local quest's marker is hidden (it is not the store's)", Q.local_["Quest Location Alert"].vis == false)
+QM.tickGuest(201)
+local count = 0
+for _, q in ipairs(Q.quests) do if q.finished and not q.__dead then count = count + 1 end end
+check("the next pass keeps the one marker (no second one at the same place)", count == 1, tostring(count))
+-- The host's tape is picked up (by anyone): its quest ends, the list empties.
+QM._onMarks({ n = "0" })
+QM.tickGuest(202)
+check("when the host's marker goes, the guest's goes too", spawned[1].__dead == true)
+-- A guest that never heard from the host does nothing.
+QM.reset()
+Q.quests = {}
+QM.tickGuest(300)
+check("no list from the host yet: nothing spawned", #Q.quests == 0)
+-- Reset destroys what this mod spawned.
+QM._onMarks(hostMsg)
+QM.tickGuest(301)
+local mark = Q.quests[#Q.quests]
+QM.reset()
+check("leaving the session removes the guest's markers", mark ~= nil and mark.__dead == true)
+UE.findAll, UE.IsClient, UE.IsServer, UE.IsStandalone = Q.real.findAll, Q.real.isClient, Q.real.isServer, Q.real.standalone
+UE.GetGameplayStatics, UE.GetWorld, UE.staticFind, Chan.broadcast = Q.real.gs, Q.real.world, Q.real.staticFind, Q.real.broadcast
+QM.reset()
+end
+
 -- --------------------------------------------------------------- verdict --
 
 print("")

@@ -434,6 +434,7 @@ local function tick()
             require("hostguard").reset()
             require("remotefx").reset()
             require("tutorials").reset()
+            require("questmarks").reset()
             require("storeedits").reset()
             require("achievements").reset()
             require("savecarry").reset()
@@ -535,6 +536,8 @@ local function tick()
     phase("HostGuard.tickGuest") require("hostguard").tickGuest(now)
     -- The host's tutorial popups and quest list, on this screen (tutorials.lua).
     phase("Tutorials.tickGuest") require("tutorials").tickGuest(now)
+    -- The quests' "go here" markers (a phone reservation's tape) (questmarks.lua).
+    phase("QuestMarks.tickGuest") require("questmarks").tickGuest(now)
 
     if UE.IsServer() then
         phase("World.tickHost") World.tickHost(now)
@@ -562,6 +565,7 @@ local function tick()
         phase("HostGuard.tickHost") require("hostguard").tickHost(now)
         -- A popup a guest caused goes to that guest; the quest list to all.
         phase("Tutorials.tickHost") require("tutorials").tickHost(now)
+        phase("QuestMarks.tickHost") require("questmarks").tickHost(now)
         -- What a guest's own action earned, on its Steam account too.
         phase("Achievements.tick") require("achievements").tick(now)
         phase("SaveCarry.tick") require("savecarry").tick(now)
@@ -695,6 +699,7 @@ local function start()
     require("propsmooth").init(Config)
     require("hostguard").init()
     require("tutorials").init(Config)
+    require("questmarks").init()
     require("storeedits").init()
     require("achievements").init()
     World.init()
