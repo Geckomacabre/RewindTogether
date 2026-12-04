@@ -11380,8 +11380,8 @@ UE.IsClient, UE.IsServer = function() return false end, function() return true e
 local gpc = H.obj("PlayerController", { __isActor = false })
 gpc.GetFullName = function() return "PlayerController /Game/x.Guest_PC" end
 UE.GetAllPlayerControllers = function() return { gpc } end
-UE.PlayerNameOf = function() return "Walmeezie" end
-local path = dir .. "RewindTogether.guest-Walmeezie.log"
+UE.PlayerNameOf = function() return "Friend" end
+local path = dir .. "RewindTogether.guest-Friend.log"
 os.remove(path)
 S._onName("PlayerController /Game/x.Guest_PC", sent[1].s)
 S._onName("PlayerController /Game/x.Guest_PC", sent[2].s)
@@ -11390,7 +11390,7 @@ local text = fh and fh:read("*a") or ""
 if fh then fh:close() end
 os.remove(path)
 check("the host writes RewindTogether.guest-<name>.log with a session header and the guest's lines",
-      text:find("Walmeezie's log", 1, true) ~= nil and text:find("mod ", 1, true) ~= nil
+      text:find("Friend's log", 1, true) ~= nil and text:find("mod ", 1, true) ~= nil
       and text:find("save failed at <path>", 1, true) ~= nil, text)
 -- A flood: at most LINES_PER_S lines a batch, the rest wait, the overflow is counted.
 UE.IsClient, UE.IsServer = function() return true end, function() return false end
