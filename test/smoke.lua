@@ -11904,6 +11904,171 @@ H.staticObjects["/Script/Engine.TextRenderComponent"] = nil
 Players._forgetClass()
 end
 
+do
+print("\n-- the slushie machine on a guest (1.9.6: \"slushie machine is broken for guest as well\") --")
+local Conc, GI, M = require("concessions"), require("guestinput"), require("mirror")
+local S = { keep = { server = UE.IsServer, client = UE.IsClient, fa = UE.findAll, act = Chan.sendAction, mach = GI.machine,
+                     asGuest = GI.asGuest, gs = UE.GetGameplayStatics, w = UE.GetWorld, sf = UE.staticFind,
+                     pawn = UE.GetPawn, ready = Chan.isReady, bc = Chan.broadcast },
+            sends = {}, list = {}, calls = {} }
+Conc.reset()
+M.reset()
+local function host() UE.IsServer, UE.IsClient = function() return true end, function() return false end end
+local function guest() UE.IsServer, UE.IsClient = function() return false end, function() return true end end
+-- A slushie cup, its own way: Fill Slush adds and caps at 1.02, Set Flavour paints it (bp/SlushCup.txt).
+local function cup(role, fill, flavour, at, parent)
+    return H.obj("SlushCup_C", { Role = role, ["Fill Percentage Alpha"] = fill, Flavour = flavour,
+        K2_GetActorLocation = function() return at or { X = 0, Y = 0, Z = 0 } end,
+        GetAttachParentActor = function() return parent end,
+        ["Fill Slush"] = function(self, a) self["Fill Percentage Alpha"] = math.min(self["Fill Percentage Alpha"] + a, 1.02) end,
+        ["Set Flavour"] = function(self, f) self.Flavour = f end,
+        ["Set can be pick up"] = function() end, SetActorEnableCollision = function() end,
+        Pickup = function(self, who) self.pickedBy = who end,
+        K2_DestroyActor = function(self) self.__dead = true end })
+end
+UE.findAll = function(short) return S.list[short] or {} end
+Chan.sendAction = function(code, loc, rot) S.sends[#S.sends + 1] = { code = code, rot = rot } return 1 end
+GI.machine = function() return nil end
+GI.asGuest = function(_, f) f() return true end
+local CUP = "/Game/VideoStore/asset/prop/Slush/SlushCup.SlushCup_C"
+UE.staticFind = function(path) if path == CUP then return H.obj("Class", { __isActor = false }) end return S.keep.sf(path) end
+UE.GetWorld = function() return H.theWorld end
+UE.GetGameplayStatics = function()
+    return H.obj("GameplayStatics", { __isActor = false,
+        BeginDeferredActorSpawnFromClass = function() S.made = cup(3, 0.0, 0) return S.made end,
+        FinishSpawningActor = function() end })
+end
+
+-- 1. A full slushie keeps its straw: the guest's game leaves it at 1.02 (the knob held to the end).
+guest()
+local gPawn = H.obj("Player_Character_C", { K2_GetActorLocation = function() return { X = 10, Y = 20, Z = 90 } end,
+    ["Set Object Hold"] = function(self, v) self["Object Hold"] = v end })
+UE.GetPawn = function() return gPawn end
+gPawn["Object Hold"] = cup(3, 1.02, 4)
+Conc.tickGuest(100)
+local s1 = S.sends[1]
+check("a guest's full slushie goes to the host at 1.02, the straw's fill, not cut to 1 (yaw 2x60 + 1.02x50)",
+      s1 ~= nil and s1.code == 18 and math.abs(s1.rot.Yaw - 171) < 0.01 and s1.rot.Pitch == 4,
+      s1 and ("yaw %s pitch %s"):format(tostring(s1.rot.Yaw), tostring(s1.rot.Pitch)) or "nothing sent")
+host()
+local hPawn = H.obj("Player_Character_C", { K2_GetActorLocation = function() return { X = 10, Y = 20, Z = 90 } end })
+local pc = H.obj("PlayerController", {})
+Conc.onGuest(pc, hPawn, "concGive", { X = 10, Y = 20, Z = 90 }, s1 and s1.rot or { Pitch = 0, Yaw = 0, Roll = 0 })
+check("the host's real slushie is made at 1.02 and flavour 4 - over 1, so its own Fill Slush shows the straw",
+      S.made ~= nil and math.abs(S.made["Fill Percentage Alpha"] - 1.02) < 0.001 and S.made.Flavour == 4,
+      S.made and ("fill %s flavour %s"):format(tostring(S.made["Fill Percentage Alpha"]), tostring(S.made.Flavour)) or "none")
+
+-- 2. A cup taken back into the guest's machine (it reuses the cup in hand): the host's is topped up, not doubled.
+guest()
+S.sends = {}
+local hostCup = cup(1, 0.6, 0)                 -- the host's, replicated, half full, no flavour yet
+gPawn["Object Hold"] = hostCup
+gPawn.PlayerState = H.obj("PlayerState", { __isActor = false, PlayerId = 7 })
+Conc.tickGuest(101)                            -- seen in hand
+GI.machine = function() return { at = { X = 300, Y = 0, Z = 90 }, obj = H.obj("SlushMachine_C", {}), name = "SlushMachine_C", localPlay = true } end
+gPawn["Object Hold"] = nil                     -- into the machine
+Conc.tickGuest(102)
+check("nothing is sent while the guest is still at the machine", #S.sends == 0, #S.sends)
+-- The host still says what it held before: half full, no flavour.
+Conc._onConc({ n = "0", k = "0", h = "1", h1 = "7;2;0.600;0", a = "0" })
+hostCup["Fill Percentage Alpha"], hostCup.Flavour = 1.02, 2
+gPawn["Object Hold"] = hostCup                 -- back in hand, full, cherry - the machine not yet left
+gPawn["AttachObject Socket"] = H.obj("SceneComponent", { __isActor = false, GetNumChildrenComponents = function() return 1 end,
+    GetChildComponent = function() return H.obj("StaticMeshComponent", { __isActor = false, GetOwner = function() return hostCup end }) end })
+Conc.tickGuest(102.6)
+check("back in hand before the guest is up, the host's older word does not empty the cup again",
+      math.abs(hostCup["Fill Percentage Alpha"] - 1.02) < 0.001 and hostCup.Flavour == 2 and #S.sends == 0,
+      ("fill %s flavour %s sent %d"):format(tostring(hostCup["Fill Percentage Alpha"]), tostring(hostCup.Flavour), #S.sends))
+GI.machine = function() return nil end
+Conc.tickGuest(103)
+local s2 = S.sends[1]
+check("back in the guest's hands, the host's cup is topped up (pitch 180 + flavour 2), not put away",
+      s2 ~= nil and s2.code == 18 and s2.rot.Pitch == 182 and math.abs(s2.rot.Yaw - 171) < 0.01 and hostCup.__dead ~= true,
+      s2 and ("pitch %s yaw %s"):format(tostring(s2.rot.Pitch), tostring(s2.rot.Yaw)) or "nothing sent")
+host()
+local before = Conc._stats().given
+local heldOnHost = cup(3, 0.6, 0)
+hPawn["Object Hold"] = heldOnHost
+Conc.onGuest(H.obj("PlayerController", {}), hPawn, "concGive", { X = 10, Y = 20, Z = 90 }, s2 and s2.rot or { Pitch = 0, Yaw = 0, Roll = 0 })
+check("the host fills and flavours the cup in the guest's hands, and makes no second one",
+      math.abs(heldOnHost["Fill Percentage Alpha"] - 1.02) < 0.001 and heldOnHost.Flavour == 2 and Conc._stats().given == before,
+      ("fill %s flavour %s made %d"):format(tostring(heldOnHost["Fill Percentage Alpha"]), tostring(heldOnHost.Flavour),
+      Conc._stats().given - before))
+guest()
+S.sends = {}
+Conc.tickGuest(104)
+check("...and the guest does not send it again", #S.sends == 0, #S.sends)
+
+-- 3. A staff member's slushie: spawned filled and flavoured as the customer asked, on the host only.
+host()
+Chan.isReady = function() return true end
+local wire = nil
+Chan.broadcast = function(t, f) if t == "conc" then wire = f end return 1 end
+local staff = H.obj("AI_Employee_Character_C", {})
+-- The machine's own two cups are child actors attached to it: not anybody's.
+local machineCup = cup(3, 0.0, 0, { X = 320, Y = 0, Z = 110 }, H.obj("SlushMachine_C", {}))
+S.list = { SlushCup_C = { machineCup, cup(3, 1.0, 5, { X = 500, Y = 0, Z = 120 }, staff) } }
+Conc.tickHost(5000)
+check("the host sends the slushie in a staff member's hands, with its flavour",
+      wire ~= nil and wire.a == "1" and wire.a1 == "2;500,0,120;1.000;5", wire and tostring(wire.a1) or "nothing sent")
+guest()
+local staffHere = H.obj("AI_Employee_Character_C", {})
+local theirs = cup(1, 0.0, 0, { X = 620, Y = 0, Z = 120 }, staffHere)     -- walked on a little
+local machineCupHere = cup(1, 0.0, 0, { X = 320, Y = 0, Z = 110 }, H.obj("SlushMachine_C", {}))
+S.list = { SlushCup_C = { machineCupHere, theirs } }
+if wire then Conc._onConc(wire) end
+Conc.tickGuest(110)
+check("the guest's copy in the staff member's hands is full and the customer's flavour (5), not uncoloured",
+      math.abs(theirs["Fill Percentage Alpha"] - 1.0) < 0.001 and theirs.Flavour == 5,
+      ("fill %s flavour %s"):format(tostring(theirs["Fill Percentage Alpha"]), tostring(theirs.Flavour)))
+check("the machine's own cups stay as they are (not filled, not counted as a staff member's)",
+      machineCupHere["Fill Percentage Alpha"] == 0.0 and machineCupHere.Flavour == 0,
+      ("fill %s flavour %s"):format(tostring(machineCupHere["Fill Percentage Alpha"]), tostring(machineCupHere.Flavour)))
+
+-- 4. What the host or a staff member does at the machine, on the guest's copy (mirror.lua).
+host()
+local KNOB = "/Game/VideoStore/asset/prop/Slush/SlushMachine-Knob.SlushMachine-Knob_C"
+local SLUSH = "/Game/VideoStore/asset/prop/Slush/SlushMachine.SlushMachine_C"
+H.staticObjects[KNOB .. ":Animation Press Knob"] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xE101 end })
+H.staticObjects[SLUSH .. ":Toggle Shake Animation"] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xE102 end })
+local sent = {}
+Chan.broadcast = function(t, f) if t == "anim" then for j = 1, tonumber(f.n) do sent[#sent + 1] = f["e" .. j] end end return 1 end
+M.tickHost(60000)
+check("the host hooks the slushie knob's press and the machine's shake",
+      H.hooks[KNOB .. ":Animation Press Knob"] ~= nil and H.hooks[SLUSH .. ":Toggle Shake Animation"] ~= nil)
+local hostKnob = H.obj("SlushMachine-Knob_C", { K2_GetActorLocation = function() return { X = 300, Y = 10, Z = 130 } end })
+local hostSlush = H.obj("SlushMachine_C", { K2_GetActorLocation = function() return { X = 300, Y = 0, Z = 90 } end })
+if H.hooks[KNOB .. ":Animation Press Knob"] then H.hooks[KNOB .. ":Animation Press Knob"](hostKnob, true, 0.25) end
+if H.hooks[SLUSH .. ":Toggle Shake Animation"] then H.hooks[SLUSH .. ":Toggle Shake Animation"](hostSlush, true) end
+M.tickHost(60000.3)
+check("the knob's press and the shake go to the guests as lines",
+      #sent == 2 and sent[1]:find("^%d+\tSlushMachine%-Knob_C\t300.0,10.0,130.0\t1,0.25$") ~= nil
+      and sent[2]:find("^%d+\tSlushMachine_C\t300.0,0.0,90.0\t1$") ~= nil, table.concat(sent, " | "))
+guest()
+local fx = H.obj("NiagaraComponent", { __isActor = false, Activate = function(self) self.on = true end,
+    Deactivate = function(self) self.on = false end })
+local gKnob = H.obj("SlushMachine-Knob_C", { K2_GetActorLocation = function() return { X = 300, Y = 10, Z = 130 } end,
+    ["Animation Press Knob"] = function(_, p, t) S.calls[#S.calls + 1] = ("press %s,%s"):format(tostring(p), tostring(t)) end })
+local gSlush = H.obj("SlushMachine_C", { K2_GetActorLocation = function() return { X = 300, Y = 0, Z = 90 } end,
+    vfx_pourICe = fx, ["Toggle Shake Animation"] = function(_, on) S.calls[#S.calls + 1] = "shake " .. tostring(on) end })
+S.list = { ["SlushMachine-Knob_C"] = { gKnob }, SlushMachine_C = { gSlush } }
+for _, l in ipairs(sent) do M._play(l) end
+check("the guest's knob is pressed and its machine shakes, pouring its ice, as the host's",
+      S.calls[1] == "press true,0.25" and S.calls[2] == "shake true" and fx.on == true, table.concat(S.calls, " | "))
+-- Not on the machine this guest works itself: its own game is moving those parts.
+GI.machine = function() return { at = { X = 300, Y = 0, Z = 90 }, name = "SlushMachine_C", localPlay = true } end
+local n = #S.calls
+for _, l in ipairs(sent) do M._play(l) end
+check("never on the slushie machine the guest is working itself", #S.calls == n, table.concat(S.calls, " | "))
+
+UE.IsServer, UE.IsClient, UE.findAll, Chan.sendAction, GI.machine, GI.asGuest = S.keep.server, S.keep.client, S.keep.fa,
+    S.keep.act, S.keep.mach, S.keep.asGuest
+UE.GetGameplayStatics, UE.GetWorld, UE.staticFind, UE.GetPawn, Chan.isReady, Chan.broadcast = S.keep.gs, S.keep.w,
+    S.keep.sf, S.keep.pawn, S.keep.ready, S.keep.bc
+Conc.reset()
+M.reset()
+end
+
 if #failures > 0 then
     print(("%d CHECK(S) FAILED:"):format(#failures))
     for _, f in ipairs(failures) do print("   " .. f) end

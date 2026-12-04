@@ -72,7 +72,13 @@ local PRODUCTS = {
                      machine = "PopcornMachine_C" },
     SlushCup_C = { kind = 2, label = "a slushie", fill = "Fill Slush", flavour = "Flavour", setFlavour = "Set Flavour",
                    class = "/Game/VideoStore/asset/prop/Slush/SlushCup.SlushCup_C",
-                   machine = "SlushMachine_C" },
+                   machine = "SlushMachine_C",
+                   -- Fill Slush caps the cup at 1.02, not 1, and only a cup over
+                   -- 1 shows its straw (bp/SlushCup.txt @46, @761-@813): the
+                   -- knob held to the end of its pour leaves it there.
+                   full = 1.02,
+                   -- Sat at with one in hand, the machine fills that one again.
+                   reuses = true },
     CottonCandy_Stick_C = { kind = 3, label = "a cotton candy", fill = "Fill CottonCandy", flavour = "Color",
                             setFlavour = "Set Color",
                             class = "/Game/VideoStore/asset/prop/CottonCandy/CottonCandy_Stick.CottonCandy_Stick_C",
@@ -101,6 +107,16 @@ local MATCH        = 40.0     -- cm: the guest's copy of a product in a machine 
 local KIND_STEP, FILL_SPAN = 60.0, 50.0
 
 local ROLE_AUTHORITY = 3      -- an actor made on this machine (not one the host sent)
+-- A guest's action 18 for the product ALREADY in its hands (one of the host's
+-- it took back into the machine, which reuses the cup in hand: SlushMachine
+-- @5789-@5938): its flavour + REFILL in the pitch, and the host dresses the one
+-- the guest holds instead of making another.
+local REFILL = 180
+local HELD_NEAR = 400.0       -- cm: a product in a staff member's or customer's hands, a second later
+
+--- The most a product's own fill function lets it hold (1 but the slushie's).
+local function fullOf(p) return p.full or 1.0 end
+local function clampFill(p, v) return math.max(0.0, math.min(fullOf(p), tonumber(v) or 0.0)) end
 
 local stats = { levelsSent = 0, levelsTaken = 0, given = 0, standIns = 0, hidden = 0, shown = 0 }
 
@@ -134,6 +150,17 @@ local function attached(actor)
 end
 
 local function roleOf(actor) return tonumber(UE.TryGet(actor, "Role")) end
+
+--- A product in a staff member's or customer's hands: attached, but not to a
+--- player and not to a machine (the slushie machine has two cups of its own
+--- as child actors, attached to it).
+local function inOthersHands(item)
+    local parent = nil
+    pcall(function() parent = item:GetAttachParentActor() end)
+    if not UE.valid(parent) then return false end
+    local cls = UE.ClassNameOf(parent) or ""
+    return cls ~= "Player_Character_C" and not MACHINES[cls] and UE.TryGet(item, "Stocked in Machine") ~= true
+end
 
 local function machineNear(cls, loc)
     local best, bestD = nil, NEAR
@@ -239,6 +266,24 @@ function Conc.tickHost(now)
             end
         end
     end
+    -- In anybody else's hands - a staff member's, a customer's. A staff member
+    -- serving a slushie spawns one filled and flavoured as the customer asked
+    -- (BTTask_Staff_GoToCheckout @16521-@16871), none of which replicates: its
+    -- place, a second later, is enough to find it among the few there are.
+    local a = 0
+    for cls, p in pairs(PRODUCTS) do
+        for _, item in ipairs(UE.findAll(cls) or {}) do
+            if UE.alive(item) and inOthersHands(item) then
+                local at, d = placeOf(item), describe(item)
+                if at and d then
+                    a = a + 1
+                    fields["a" .. a] = ("%d;%.0f,%.0f,%.0f;%.3f;%d"):format(p.kind, at.X, at.Y, at.Z, d.fill, d.flavour)
+                    -- Not its place: a staff member walking is not news.
+                    sig[#sig + 1] = ("a%d;%.3f;%d"):format(p.kind, d.fill, d.flavour)
+                end
+            end
+        end
+    end
     for _, pawn in ipairs(UE.findAll("Player_Character_C") or {}) do
         local item = UE.alive(pawn) and UE.TryGet(pawn, "Object Hold") or nil
         local d = UE.alive(item) and describe(item) or nil
@@ -249,8 +294,8 @@ function Conc.tickHost(now)
             sig[#sig + 1] = fields["h" .. h]
         end
     end
-    fields.k, fields.h = tostring(k), tostring(h)
-    if n + k + h == 0 then return end
+    fields.k, fields.h, fields.a = tostring(k), tostring(h), tostring(a)
+    if n + k + h + a == 0 then return end
     local s = table.concat(sig, ";")
     if s ~= lastSig or (now - lastAt) > RESEND then
         if Chan.broadcast("conc", fields) > 0 then
@@ -277,11 +322,24 @@ local function spawnAt(path, loc)
 end
 
 --- A guest's game handed it a product: make a real one, in its hands.
-local function give(pc, pawn, p, fill, flavour)
+local function give(pc, pawn, p, fill, flavour, refill)
     local key = pc:GetFullName()
     local now = os.clock()
     if givenAt[key] and (now - givenAt[key]) < GIVE_ONCE then return end
     givenAt[key] = now
+    if refill then
+        -- The host's product the guest took back into its machine: the same
+        -- one, filled and flavoured as the guest's machine left it.
+        local held = UE.TryGet(pawn, "Object Hold")
+        if UE.alive(held) and UE.ClassNameOf(held) == p.cls then
+            dress(held, p, fill, flavour)
+            stats.refilled = (stats.refilled or 0) + 1
+            hostNext = 0             -- everyone hears it on the next tick
+            Log.info("concessions: %s topped up %s in their hands", UE.PlayerNameOf(pc) or "a guest", p.label)
+            return
+        end
+        -- Not in its hands any more: a new one, as a guest's first.
+    end
     local at = placeOf(pawn)
     if not at then return end
     local item = spawnAt(p.class, { X = at.X, Y = at.Y, Z = at.Z + 40.0 })
@@ -335,8 +393,10 @@ function Conc.onGuest(pc, pawn, what, loc, rot)
         local kind = math.floor((yaw + 0.5) / KIND_STEP)
         local p = BY_KIND[kind]
         if not p then return end
-        local fill = math.max(0.0, math.min(1.0, (yaw - kind * KIND_STEP) / FILL_SPAN))
-        give(pc, pawn, p, fill, math.floor((r.Pitch % 360.0) + 0.5))
+        local fill = clampFill(p, (yaw - kind * KIND_STEP) / FILL_SPAN)
+        local pitch = math.floor((r.Pitch % 360.0) + 0.5)
+        local refill = pitch >= REFILL
+        give(pc, pawn, p, fill, refill and pitch - REFILL or pitch, refill)
     end
 end
 
@@ -350,6 +410,9 @@ local working = nil           -- { at, obj, popcorn, sent, changedAt } the machi
 local guestNow = 0            -- the guest's clock, as tickGuest last saw it
 local hidden = {}             -- full names of the host's products hidden here
 local described = {}          -- player id -> { kind, fill, flavour } the host says they hold
+local othersHeld = {}         -- full names of products in a staff member's / customer's hands the host described
+local hostHeld = nil          -- { key, kind, at } the host's product last seen in this guest's hands
+local refilling = nil         -- { key, kind, untilAt } a top-up sent, until the host's word agrees
 
 --- The concession machine this guest's own game sits at, or nil.
 local function myMachine()
@@ -402,6 +465,29 @@ local function onConc(fields)
             if best and dress(best, p, tonumber(fill), tonumber(flavour)) then stats.shown = stats.shown + 1 end
         end
     end
+    -- What staff members and customers hold: the nearest of the kind in
+    -- somebody's (not a player's) hands.
+    othersHeld = {}
+    for i = 1, tonumber(fields.a) or 0 do
+        local kind, x, y, z, fill, flavour =
+            (fields["a" .. i] or ""):match("^(%d+);([%d%.%-]+),([%d%.%-]+),([%d%.%-]+);([%d%.]+);(%d+)$")
+        local p = kind and BY_KIND[tonumber(kind)]
+        if p then
+            local at, best, bestD = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }, nil, HELD_NEAR
+            for _, item in ipairs(UE.findAll(p.cls) or {}) do
+                if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and inOthersHands(item) then
+                    local d = distance(placeOf(item), at)
+                    if d < bestD then best, bestD = item, d end
+                end
+            end
+            if best then
+                local key = nil
+                pcall(function() key = best:GetFullName() end)
+                if key then othersHeld[key] = true end
+                if dress(best, p, tonumber(fill), tonumber(flavour)) then stats.shown = stats.shown + 1 end
+            end
+        end
+    end
     -- What each player holds.
     described = {}
     for i = 1, tonumber(fields.h) or 0 do
@@ -417,23 +503,33 @@ local function showHeld()
     for _, pawn in ipairs(UE.findAll("Player_Character_C") or {}) do
         local item = UE.alive(pawn) and heldBy(pawn) or nil
         local p = item and roleOf(item) ~= ROLE_AUTHORITY and PRODUCTS[UE.ClassNameOf(item) or ""] or nil
-        if p then
-            local d = described[playerIdOf(pawn) or -1]
+        local key = nil
+        if p and (refilling or (hostHeld and hostHeld.away)) then pcall(function() key = item:GetFullName() end) end
+        local d = p and described[playerIdOf(pawn) or -1] or nil
+        if p and hostHeld and hostHeld.away and key == hostHeld.key then
+            -- Back from this guest's machine, not yet told to the host
+            -- (checkHands): the host's word is older than what it shows.
+        elseif p and refilling and key == refilling.key and guestNow < refilling.untilAt
+                and not (d and d.kind == p.kind and math.abs(d.fill - (tonumber(UE.TryGet(item, FILL)) or 0)) < 0.01
+                         and (p.flavour == nil or d.flavour == tonumber(UE.TryGet(item, p.flavour)))) then
+            -- This guest's own top-up, on its way to the host: left as it is.
+        elseif p then
             if d and d.kind == p.kind then
                 if dress(item, p, d.fill, d.flavour) then stats.shown = stats.shown + 1 end
-            elseif dress(item, p, 1.0, nil) then
+            elseif dress(item, p, fullOf(p), nil) then
                 stats.shown = stats.shown + 1
             end
         end
     end
-    -- In anybody else's hands (a customer's): full - they only leave a machine so.
+    -- In anybody else's hands (a customer's) the host did not describe: full -
+    -- they only leave a machine so.
     for cls, p in pairs(PRODUCTS) do
         for _, item in ipairs(UE.findAll(cls) or {}) do
-            if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and attached(item)
+            local key = nil
+            pcall(function() key = item:GetFullName() end)
+            if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and inOthersHands(item) and not othersHeld[key or ""]
                     and (tonumber(UE.TryGet(item, FILL)) or 0) < 0.99 then
-                local parent = nil
-                pcall(function() parent = item:GetAttachParentActor() end)
-                if UE.ClassNameOf(parent) ~= "Player_Character_C" and dress(item, p, 1.0, nil) then
+                if dress(item, p, fullOf(p), nil) then
                     stats.shown = stats.shown + 1
                 end
             end
@@ -459,8 +555,9 @@ local function hideHostProducts(at, hide)
             if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY then
                 local key = nil
                 pcall(function() key = item:GetFullName() end)
+                -- Not the host's cup this guest brought in to fill again.
                 if key and hide and not attached(item) and distance(placeOf(item), at) < IN_MACHINE
-                        and not hidden[key] then
+                        and not hidden[key] and not (hostHeld and hostHeld.key == key) then
                     pcall(function() item:SetActorHiddenInGame(true) end)
                     hidden[key] = true
                     stats.hidden = stats.hidden + 1
@@ -482,11 +579,37 @@ local function checkHands()
     local hold = UE.TryGet(pawn, "Object Hold")
     if not UE.alive(hold) then return end
     local d = describe(hold)
-    -- Only one made HERE: the host's arrives over the network, and is the real one.
-    if not d or roleOf(hold) ~= ROLE_AUTHORITY then return end
+    if not d then return end
+    if roleOf(hold) ~= ROLE_AUTHORITY then
+        -- The host's, the real one. Back from this guest's machine changed
+        -- (the slushie machine reuses the cup in hand, SlushMachine
+        -- @5789-@5938): the host is told, and dresses its own the same way.
+        if myMachine() then return end    -- still at it: the cup may not be done
+        local key = nil
+        pcall(function() key = hold:GetFullName() end)
+        if not (key and hostHeld and hostHeld.key == key and hostHeld.away) then
+            hostHeld = key and { key = key, kind = d.p.kind } or nil
+            return
+        end
+        hostHeld.away = nil              -- back in this guest's hands
+        local mine = described[playerIdOf(pawn) or -1]
+        if mine and mine.kind == d.p.kind and math.abs(mine.fill - d.fill) < 0.01
+                and (d.p.flavour == nil or mine.flavour == d.flavour) then
+            return                       -- unchanged by the machine
+        end
+        local at = placeOf(pawn)
+        if not at then return end
+        local yaw = d.p.kind * KIND_STEP + clampFill(d.p, d.fill) * FILL_SPAN
+        local sent = Chan.sendAction(ACTION_GIVE, at, { Pitch = REFILL + (d.flavour or 0), Yaw = yaw, Roll = 0.0 })
+        refilling = { key = key, kind = d.p.kind, untilAt = guestNow + 3.0 }
+        stats.refills = (stats.refills or 0) + 1
+        Log.info("concessions: %s topped up - %s", d.p.label,
+                 sent > 0 and "the host's is being filled the same" or "COULD NOT REACH THE HOST")
+        return
+    end
     local at = placeOf(pawn)
     if not at then return end
-    local yaw = d.p.kind * KIND_STEP + math.max(0.0, math.min(1.0, d.fill)) * FILL_SPAN
+    local yaw = d.p.kind * KIND_STEP + clampFill(d.p, d.fill) * FILL_SPAN
     local sent = Chan.sendAction(ACTION_GIVE, at, { Pitch = d.flavour or 0, Yaw = yaw, Roll = 0.0 })
     pcall(function() pawn["Set Object Hold"](pawn, nil) end)
     pcall(function() hold:K2_DestroyActor() end)
@@ -514,6 +637,10 @@ function Conc.tickGuest(now)
             working = { at = mine.at, obj = mine.obj, popcorn = mine.name == POPCORN,
                         sent = UE.alive(mine.obj) and levelOf(mine.obj) or nil, changedAt = now }
             hideHostProducts(mine.at, true)
+            -- Sat down with the host's product of this machine in hand: the
+            -- machine takes it back in (checkHands sends what it becomes).
+            local p = MACHINES[mine.name]
+            if hostHeld and p and p.reuses and hostHeld.kind == p.kind then hostHeld.away = true end
         end
         if working.popcorn and now >= reportNext then
             reportNext = now + REPORT_EVERY
@@ -543,6 +670,7 @@ end
 function Conc.reset()
     hostNext, lastSig, lastAt, givenAt = 0, nil, 0, {}
     reportNext, handsNext, heldNext, working, hidden, described = 0, 0, 0, nil, {}, {}
+    othersHeld, hostHeld, refilling = {}, nil, nil
     guestNow = 0
 end
 
