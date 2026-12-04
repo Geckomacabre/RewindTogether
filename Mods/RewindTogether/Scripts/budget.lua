@@ -46,11 +46,15 @@ function Budget.add(job, step) job.steps[#job.steps + 1] = step end
 
 --- Run the job's steps until `over()` (at least one runs). True when the
 --- last step has finished.
+--- A step that fails ends the job: true, and the error as a second value
+--- (the caller drops what it gathered rather than retry that step forever).
 function Budget.steps(job, over)
     job.over = over
     while job.i <= #job.steps do
         local step = job.steps[job.i]
-        if step(job) ~= "again" then job.i = job.i + 1 end
+        local ok, r = pcall(step, job)
+        if not ok then return true, tostring(r) end
+        if r ~= "again" then job.i = job.i + 1 end
         if over() then break end
     end
     return job.i > #job.steps

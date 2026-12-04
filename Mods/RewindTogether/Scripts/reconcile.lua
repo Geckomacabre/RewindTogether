@@ -161,6 +161,7 @@ function Reconcile.tickGuest(now)
         if over() then break end
     end
     cursor = i
+    if i <= last then nextLook = now end          -- the rest of this slice next tick
     stats.looks = stats.looks + 1
 end
 

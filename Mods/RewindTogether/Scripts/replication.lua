@@ -63,6 +63,8 @@ local childChecked = {}
 -- The list is fetched again each call (actors are never kept across frames).
 local SWEEP_CHUNK = 120
 local SWEEP_US = 1000         -- a call's share of the frame (budget.lua)
+local sweepCut = false        -- the last sweep stopped in a class: go on next tick
+local sweptAt = -1
 local GUEST_US = 1000
 local sweepOffset = 0
 local sweepingAll = false     -- sweepAll's own pass: no burst, no hint (it is the full pass)
@@ -501,6 +503,7 @@ function Replication.sweep()
     -- A call stops when its share of the frame is used (budget.lua) and the
     -- next goes on from that actor; sweepAll, the full pass, has no share.
     local over = sweepingAll and function() return false end or Budget.over(SWEEP_US)
+    sweepCut, sweptAt = false, os.clock()
     if sweepCursor > #classes then sweepCursor, sweepOffset = 1, 0 end
     for _ = 1, math.min(CLASSES_PER_SWEEP, #classes) do
         local want = classes[sweepCursor]
@@ -561,7 +564,7 @@ function Replication.sweep()
                 sweepOffset = upto
             end
             if patchedHere > 0 and not sweepingAll then Replication._hostPatched(want, patchedHere) end
-            if stopped then break end
+            if stopped then sweepCut = true break end
         end
         if over() then break end
     end
@@ -752,11 +755,18 @@ end
 
 --- Host, from main.lua's tick: the fast round, while one is on.
 function Replication.tickHost(now)
-    if hostBurst <= 0 or not active or not UE.IsServer() then return end
+    if not active or not UE.IsServer() then return end
+    if hostBurst <= 0 then
+        -- A sweep its share cut short goes on next tick, not at the next
+        -- slice (main.lua's), so a round takes as long as it did.
+        if sweepCut and os.clock() - sweptAt > 0.05 then Replication.sweep() end
+        return
+    end
     if now < hostNextBurst then return end
     hostNextBurst = now + BURST_EVERY
-    hostBurst = hostBurst - 1
     Replication.sweep()
+    -- A burst is counted in whole classes: one cut short goes on next call.
+    if sweepCut then hostNextBurst = now else hostBurst = hostBurst - 1 end
     if hostBurst <= 0 and next(hostByClass) then
         local parts = {}
         for c, n in pairs(hostByClass) do parts[#parts + 1] = ("%s %d"):format(c, n) end
@@ -765,6 +775,8 @@ function Replication.tickHost(now)
         hostByClass, hostBurstWhy = {}, nil
     end
 end
+
+function Replication._burstLeft() return hostBurst end
 
 function Replication._hostPatched(want, n)
     hostByClass[want] = (hostByClass[want] or 0) + n

@@ -501,25 +501,31 @@ function World.tickHost(now)
     if not UE.IsServer() or not Chan.isReady() then skyJob, worldJob = nil, nil return end
     local over = Budget.over(WORLD_US)
     if skyJob then
-        if Budget.steps(skyJob, over) then
-            if next(skyJob.acc) then Chan.broadcast("sky", skyJob.acc) end
+        local done, err = Budget.steps(skyJob, over)
+        if done then
+            if err then Log.warn("sky: a pass failed (%s) - the next one starts afresh", err)
+            elseif next(skyJob.acc) then Chan.broadcast("sky", skyJob.acc) end
             skyJob = nil
         end
         return
     end
     if worldJob then
-        if Budget.steps(worldJob, over) then
-            sendWorld(worldJob.acc)
+        local done, err = Budget.steps(worldJob, over)
+        if done then
+            if err then Log.warn("store look: a pass failed (%s) - the next one starts afresh", err)
+            else sendWorld(worldJob.acc) end
             worldJob = nil
         end
         return
     end
-    if now - lastSky >= SKY_EVERY then
+    -- Both due: the one that waited longer first, so neither starves the other.
+    local skyDue, pushDue = now - lastSky >= SKY_EVERY, now - lastPush >= PUSH_EVERY
+    if skyDue and not (pushDue and lastPush < lastSky) then
         lastSky = now
         skyJob = newSkyJob()
         return World.tickHost(now)
     end
-    if now - lastPush >= PUSH_EVERY then
+    if pushDue then
         lastPush = now
         worldJob = newWorldJob()
         return World.tickHost(now)

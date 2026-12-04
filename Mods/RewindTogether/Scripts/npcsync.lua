@@ -478,8 +478,9 @@ function Npc.tickHost(now)
     -- MEASURED (live, 4 Dec 2026, rt.prof on the host): up to 8.3 ms in one
     -- call, most of it the looks (every part and colour of a customer). The
     -- looks stop once the frame's share is used (budget.lua); the ones left
-    -- are still due and go on the next state tick.
-    local over = Budget.over(LOOKS_US)
+    -- are still due and go on the next state tick. (The share is the
+    -- looks': the state message itself must be whole.)
+    local over = nil
 
     local entries, due, alive = {}, {}, {}
     Safety.guard(STATE_OP, eachNpc, function(npc, code)
@@ -518,6 +519,7 @@ function Npc.tickHost(now)
             end
     end)
     -- Read in this same tick, so the actors are the ones just checked alive.
+    over = Budget.over(LOOKS_US)
     for k, d in ipairs(due) do
         if k > 1 and over() then break end
         if UE.trace then UE.trace("npc look", d.id) end

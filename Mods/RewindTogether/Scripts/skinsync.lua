@@ -215,10 +215,16 @@ end
 --- Host: the scan's next share (from tickHost, every call while one is on).
 function SkinSync._scanStep()
     if not scanJob then return end
-    if Budget.steps(scanJob, Budget.over(SCAN_US)) then
+    local done, err = Budget.steps(scanJob, Budget.over(SCAN_US))
+    if done then
         local job = scanJob
         scanJob = nil
-        finishScan(job)
+        if err then
+            dirty = true          -- the next poll scans again
+            Log.warn("skins: a scan failed (%s) - the next poll starts afresh", err)
+        else
+            finishScan(job)
+        end
     end
 end
 

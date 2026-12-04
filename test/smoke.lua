@@ -10355,6 +10355,20 @@ end
         check(("sweep, %d tapes: one call %d us at most (whole: %d us), every tape reached in %d calls"):format(
                   N, worst, whole, calls),
               worst <= LIMIT and count(list) == N, ("%d of %d"):format(count(list), N))
+        -- A new day's fast round at the live cost (10.8 ms for a chunk of up to 120:
+        -- ~90 us an actor, about ten a call) still reaches every tape: a burst
+        -- is counted in whole classes, and a cut-short one goes on next call.
+        COST, seen = 90, {}
+        Rep.hostBurst("bench")
+        local bNow, bCalls = 0, 0
+        repeat
+            UE.endFrame() UE.beginFrame()
+            Rep.tickHost(bNow)
+            bNow, bCalls = bNow + 0.1, bCalls + 1
+        until Rep._burstLeft() <= 0 or bCalls > 5000
+        COST = 20
+        check(("a new day's fast round, %d tapes at 90 us each: all reached before it ends (%d calls)"):format(N, bCalls),
+              count(list) == N, ("%d of %d"):format(count(list), N))
         Rep.setActive(false)
 
         -- The guest's movement-flag pass over the same class.
