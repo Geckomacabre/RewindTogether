@@ -7543,6 +7543,66 @@ check("the rewinder's sounds play on the guest's rewinder - the sound only, neve
       H.snd.log[1] == "rewinding play" and H.snd.log[2] == "door sound insert" and H.snd.log[3] == "door play"
       and #H.snd.log == 3, table.concat(H.snd.log, " | "))
 UE.findAll = H.snd.findAll
+-- REPORTED (1.9.6): "he doesn't see the tape when doing the return desk
+-- rewinds". The case's move flies its tape along "End Animation for Tape",
+-- set only at the host's spawn (ExposeOnSpawn, not replicated): zeros on a
+-- guest, so the tape went to the world's origin. The guest's copy is given
+-- its own rewinder's VHS Tape Location before the move is played.
+H.rw = { order = {}, set = {} }
+H.rw.slotT = { Rotation = { X = 0, Y = 0, Z = 0.7071, W = 0.7071 }, Translation = { X = 1951, Y = 12, Z = 104 },
+               Scale3D = { X = 1, Y = 1, Z = 1 } }
+H.rw.rewinder = H.obj("Rewinder_C", { K2_GetActorLocation = function() return { X = 1950, Y = 0, Z = 90 } end,
+    ["VHS Tape Location"] = H.obj("SceneComponent", { __isActor = false,
+        K2_GetComponentToWorld = function() return H.rw.slotT end }) })
+H.rw.farRewinder = H.obj("Rewinder_C", { K2_GetActorLocation = function() return { X = 9000, Y = 0, Z = 90 } end,
+    ["VHS Tape Location"] = H.obj("SceneComponent", { __isActor = false,
+        K2_GetComponentToWorld = function() return { Rotation = { X = 0, Y = 0, Z = 0, W = 1 },
+            Translation = { X = 9000, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } } end }) })
+H.rw.case = H.obj("videotape_FullDetail_C", { K2_GetActorLocation = function() return { X = 1883, Y = 0, Z = 95 } end,
+    ["End Animation for Tape"] = { Translation = { X = 0, Y = 0, Z = 0 } } })
+for _, fn in ipairs({ "Move Tape to Rewind", "Move Tape Out of Rewind", "Move Tape in box" }) do
+    H.rw.case[fn] = function(self)
+        H.rw.order[#H.rw.order + 1] = fn .. " to " .. tostring(self["End Animation for Tape"].Translation.X)
+    end
+end
+H.rw.ksl = H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"]
+H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = H.obj("KismetSystemLibrary", { __isActor = false,
+    SetTransformPropertyByName = function(_, obj, name, t)
+        if not (type(name) == "table" and name.__fname) then error("not an FName") end
+        obj[name:ToString()] = t
+        H.rw.set[#H.rw.set + 1] = name:ToString()
+    end })
+UE._resetLookups()
+H.rw.findAll = UE.findAll
+UE.findAll = function(short)
+    if short == "Rewinder_C" then return { H.rw.farRewinder, H.rw.rewinder } end
+    if short == "videotape_FullDetail_C" then return { H.rw.case } end
+    return H.rw.findAll(short)
+end
+Mirror._play("7	videotape_FullDetail_C	1883.0,0.0,95.0	")
+check("the guest's tape case is given its own rewinder's slot before the move into the rewinder is played",
+      H.rw.order[1] == "Move Tape to Rewind to 1951" and H.rw.set[1] == "End Animation for Tape"
+      and H.rw.case["End Animation for Tape"].Rotation.W == 0.7071, table.concat(H.rw.order, " | "))
+Mirror._play("8	videotape_FullDetail_C	1883.0,0.0,95.0	")
+Mirror._play("9	videotape_FullDetail_C	1883.0,0.0,95.0	")
+check("... and so are the move out of the rewinder and back into the case (never the world's origin)",
+      H.rw.order[2] == "Move Tape Out of Rewind to 1951" and H.rw.order[3] == "Move Tape in box to 1951",
+      table.concat(H.rw.order, " | "))
+-- No rewinder near the case: the move still plays, nothing is invented.
+H.rw.case2 = H.obj("videotape_FullDetail_C", { K2_GetActorLocation = function() return { X = 5000, Y = 5000, Z = 95 } end,
+    ["End Animation for Tape"] = { Translation = { X = 7, Y = 0, Z = 0 } } })
+H.rw.case2["Move Tape to Rewind"] = function(self) H.rw.order[#H.rw.order + 1] = "far " .. self["End Animation for Tape"].Translation.X end
+UE.findAll = function(short)
+    if short == "Rewinder_C" then return { H.rw.farRewinder, H.rw.rewinder } end
+    if short == "videotape_FullDetail_C" then return { H.rw.case2 } end
+    return H.rw.findAll(short)
+end
+Mirror._play("7	videotape_FullDetail_C	5000.0,5000.0,95.0	")
+check("a case with no rewinder near keeps what it has (the move still plays)", H.rw.order[4] == "far 7",
+      table.concat(H.rw.order, " | "))
+UE.findAll = H.rw.findAll
+H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = H.rw.ksl
+UE._resetLookups()
 -- REPORTED (17 Nov 2026): "the guest game doesn't have the reserved stickers".
 -- MEASURED: the host showed it on four tapes, a guest who joined later on two.
 -- The host sends where its reserved / for-sale tapes stand; the guest puts

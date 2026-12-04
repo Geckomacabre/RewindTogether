@@ -518,6 +518,62 @@ local function applyPart(k, cls, at, st)
     stats.played = stats.played + 1
 end
 
+--[[
+    WHERE THE CASE'S TAPE GOES. REPORTED (1.9.6, the player on a guest): "he
+    doesn't see the tape when doing the return desk rewinds". The tape case
+    (videotape_FullDetail_C) flies its tape into the rewinder and back along
+    "End Animation for Tape" (Move Tape to Rewind / Out of Rewind / in box,
+    bp/videotape_FullDetail.txt @6099-@6712; the Timeline's every frame,
+    @3654-@4939). That transform is an ExposeOnSpawn variable the host's drop
+    box sets at the spawn - its rewinder's "VHS Tape Location"
+    (bp/Scanner_Dropbox.txt @268-@340) - and it is not replicated: on the
+    guest's copy it is all zeros, so the replayed move flew the tape to the
+    world's origin, under the floor, whoever had put it in. The guest's copy
+    is given the same place before a move is played: its own rewinder's VHS
+    Tape Location (the nearest rewinder; the level's, where the host's is).
+]]
+local CASE_MOVES = { ["Move Tape to Rewind"] = true, ["Move Tape Out of Rewind"] = true,
+                     ["Move Tape in box"] = true }
+local REWINDER_NEAR = 400.0   -- cm: a desk's case spawns on its scanner, the rewinder beside it
+
+local function plainTransform(t)
+    local out = nil
+    pcall(function()
+        local r, l, s = t.Rotation, t.Translation, t.Scale3D
+        out = { Rotation = { X = r.X, Y = r.Y, Z = r.Z, W = r.W },
+                Translation = { X = l.X, Y = l.Y, Z = l.Z },
+                Scale3D = { X = s.X, Y = s.Y, Z = s.Z } }
+    end)
+    return out
+end
+
+--- Guest: the case's "End Animation for Tape", as the host's drop box set it.
+function Mirror._aimCase(case)
+    local at = nil
+    pcall(function() at = UE.vec(case:K2_GetActorLocation()) end)
+    if not at then return false end
+    local best, bestD = nil, REWINDER_NEAR
+    for _, r in ipairs(UE.findAll("Rewinder_C") or {}) do
+        local v = nil
+        pcall(function() v = UE.vec(r:K2_GetActorLocation()) end)
+        if v then
+            local dx, dy, dz = v.X - at.X, v.Y - at.Y, v.Z - at.Z
+            local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if d < bestD then best, bestD = r, d end
+        end
+    end
+    local slot = best and UE.TryGet(best, "VHS Tape Location") or nil
+    if not UE.valid(slot) then return false end
+    local t = nil
+    pcall(function() t = plainTransform(slot:K2_GetComponentToWorld()) end)
+    if not t then return false end
+    local ksl = UE.GetKismetSystemLibrary()
+    local ok = ksl and pcall(function() ksl:SetTransformPropertyByName(case, FName("End Animation for Tape"), t) end)
+    if not ok then ok = UE.TrySet(case, "End Animation for Tape", t) end
+    if ok then stats.aimed = (stats.aimed or 0) + 1 end
+    return ok and true or false
+end
+
 local function play(line)
     local pk, pcls, px, py, pz, pst = line:match("^p(%d+)\t([%w_%-]+)\t([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)\t(.*)$")
     if pk then
@@ -548,6 +604,7 @@ local function play(line)
         return
     end
     local fn = e[2]      -- a literal from LIST, never the message's text
+    if e[1] == P.case and CASE_MOVES[fn] then Mirror._aimCase(actor) end
     if pcall(function() actor[fn](actor, table.unpack(values, 1, #e[3])) end) then
         stats.played = stats.played + 1
     end
