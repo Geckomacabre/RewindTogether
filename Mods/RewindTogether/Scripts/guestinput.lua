@@ -122,6 +122,9 @@ local ACTIONS = {
     -- since 1.9.6: Yaw = 100 + change x 100). The host adds it to its own
     -- level, so two players' scoops add up (F19). 17 stays for an older guest.
     [26] = { label = "the popcorn level changed", special = "concDelta" },
+    -- Not a key: a button of the end-of-day summary clicked on the guest's
+    -- screen (dayend.lua: X which, Y the page it was on).
+    [27] = { label = "a button of the end-of-day summary", special = "dayButton" },
 }
 
 -- Machines whose clicks stay on the guest's screen although they are worked
@@ -791,7 +794,8 @@ end
 --- four seconds in the game makes the front door usable again (OpenSign's
 --- delayed "Store Open Status change"), so a guest shutting it would start a
 --- SECOND end of the day on the host: another +100 XP and a second summary
---- over the first. Guests wait for the next day.
+--- over the first. A guest's presses wait for the next day - which a guest
+--- can start itself, from its copy of the summary (dayend.lua, action 27).
 local function dayIsOver()
     local gm = UE.GetGameMode()
     local w = UE.valid(gm) and UE.TryGet(gm, "End of Day Interface") or nil
@@ -1243,6 +1247,10 @@ local function replay(pc, code, loc, rot)
     if action.special == "calendarClaim" then return require("calendar").onGuest(pc, pawn, loc, rot) end
     if action.special == "repairDone" then return require("repairs").onGuest(pc, pawn, loc, rot) end
     if action.special == "scrollStack" then return require("carrysync").onGuestScroll(pc, pawn, rot, asGuest) end
+    -- The summary's Continue and New Day: a guest may move the day on too
+    -- (1.9.6 report). Only while the summary is up; dayend.lua applies the
+    -- game's own rule (the host's page, the button enabled there).
+    if action.special == "dayButton" then return require("dayend").onGuest(pc, loc, asGuest) end
     if dayIsOver() then
         Log.debug("ignored a guest's %s: the day is over on the host", action.label)
         return

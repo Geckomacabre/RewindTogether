@@ -147,6 +147,10 @@ local LIST = {
     { P.door,     "Toggle Door",                            "bn" },
     { P.door,     "Knock",                                  "" },
     { P.door,     "Set Interactable",                       "b" },
+    -- The front door's "close the store" prompt (Weather Day Shift End Event
+    -- / Reset Door UI, bp/Door_FrontDoor.txt @1132 @1516): a guest's copy is
+    -- never bound to the weather and never shows it (doors.lua).
+    { P.door,     "Toggle 3D Widget",                       "b" },
 }
 -- Components watched by class: { name, "rel" | "world" }. A "world" one is
 -- read and put by its world place (its parent changes on the way).
@@ -606,6 +610,9 @@ local function play(line)
     local i, cls, x, y, z, args =line:match("^(%d+)\t([%w_%-]+)\t([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)\t(.*)$")
     local e = LIST[tonumber(i or "")]
     if not (e and cls) then return end
+    -- The coiling back-alley door's own Toggle Door destroys its meshes (an
+    -- expansion bought): worldsync's, never played here (doors.lua).
+    if e[1] == P.door and cls == "Door_BackAlley_Coiling_C" then return end
     local actor = nearest(cls, { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) })
     if not actor then stats.missed = stats.missed + 1 return end
     local values, k = {}, 0

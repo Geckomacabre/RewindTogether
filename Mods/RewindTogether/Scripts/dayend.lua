@@ -25,10 +25,27 @@
     the level and XP texts, the bar, the page it is on - every couple of
     seconds while it is up. The guest builds the same widget (its Construct
     finds no GameMode and leaves every text alone), writes those texts into
-    it through the statistic panels' own Set Text, greys out the two buttons
-    (the next day is the host's to start), and closes it when the host's
-    closes - the widget's own closing animation - then shows the game's
-    new-day banner with the host's day and season.
+    it through the statistic panels' own Set Text, and closes it when the
+    host's closes - the widget's own closing animation - then shows the
+    game's new-day banner with the host's day and season.
+
+    THE BUTTONS ARE EVERYONE'S. REPORTED (1.9.6, the player on a guest):
+    "friend says he can't close the door to start the next day either". Up to
+    now the next day was the host's alone: a guest's copy had both buttons
+    greyed out, and its presses were dropped while the summary was up
+    (guestinput.lua dayIsOver). Now a guest's buttons are as usable as the
+    host's are at that moment (the host sends which are; the new-day one only
+    after the XP has counted up, Unlock Button Continue @6793), with the
+    mouse to click them, and a click - or the Accept key, which clicks them
+    too (@1356-@1887) - runs on the host, as that guest (guestinput.lua
+    asGuest): the game's own Continue (@8602: next page, Init Animation XP
+    Fct) or New Day (@12798: the button greyed, Go to Next day event). Only
+    when the host's summary is on the page the guest clicked from and that
+    button is enabled there - the game's own Accept rule - so two players
+    clicking at once, or a click that arrives late, moves it on once.
+    The guest's own copy is hooked on the two events those buttons run (Init
+    Animation XP Fct, Go to Next day event): a Blueprint event of the widget,
+    nothing native.
 ]]
 
 local Log    = require("log")
@@ -64,6 +81,15 @@ local TEXTS = { d = "txt_Date", ln = "txt_LevelName", lx = "txt_Level_Player-XP"
 -- continue button UX_Button_Base -> UX_Button_ContinueToStats; the old name
 -- stays for older builds.
 local BUTTONS = { "UX_Button_NewDay", "UX_Button_ContinueToStats", "UX_Button_Base", "Button_115" }
+local CONTINUE = { "UX_Button_ContinueToStats", "UX_Button_Base" }
+local NEWDAY   = "UX_Button_NewDay"
+-- A guest's click on the summary (guestinput.lua action 27): X which, Y the
+-- page it was clicked on.
+local ACTION_DAY = 27
+local CLICK_CONTINUE, CLICK_NEWDAY = 1, 2
+local EV_CLASS = SUMMARY .. ":"
+local EV_CONTINUE = "Init Animation XP Fct"     -- Continue's (@8739); nothing else calls it on a guest
+local EV_NEWDAY   = "Go to Next day event"      -- New Day's (@8759)
 -- Shown or hidden by the summary's Construct and its XP animation - which a
 -- guest's copy never gets as far as (it finds no GameMode). MEASURED: a
 -- guest's XP page said "LEVEL UP!" over an empty unlock box the host's had
@@ -106,6 +132,24 @@ end
 local function inViewport(w)
     local ok, on = pcall(function() return w:IsInViewport() end)
     return ok and on == true
+end
+
+local function continueButton(w)
+    for _, name in ipairs(CONTINUE) do
+        local b = UE.TryGet(w, name)
+        if UE.valid(b) then return b end
+    end
+    return nil
+end
+
+local function isEnabled(b)
+    if not UE.valid(b) then return false end
+    local ok, on = pcall(function() return b:GetIsEnabled() end)
+    return ok and on == true
+end
+
+local function pageOf(w)
+    return tonumber(UE.TryGet(UE.TryGet(w, "WidgetSwitcher"), "ActiveWidgetIndex"))
 end
 
 --------------------------------------------------------------------------
@@ -154,6 +198,9 @@ local function collect(w)
     end
     fields.v = table.concat(shown)
     fields.u = unlocksOf(w)
+    -- Which buttons can be clicked now: Continue, New Day. Also says to the
+    -- guest that this host takes its clicks (an older one sends no "e").
+    fields.e = (isEnabled(continueButton(w)) and "1" or "0") .. (isEnabled(UE.TryGet(w, NEWDAY)) and "1" or "0")
     return fields
 end
 
@@ -256,6 +303,58 @@ function DayEnd.tickHost(now)
     end
 end
 
+--- Host: a guest clicked a button of the summary (guestinput.lua action
+--- 27, loc.X which button, loc.Y the page it was on). Runs the game's own
+--- handler on the host's summary, as that guest, when the game's Accept rule
+--- allows it. Returns true when it ran.
+function DayEnd.onGuest(pc, loc, asGuest)
+    if not UE.IsServer() then return false end
+    local at = UE.vec(loc)
+    local which, from = at and math.floor(at.X + 0.5), at and math.floor(at.Y + 0.5)
+    local gm = UE.GetGameMode()
+    local w = UE.valid(gm) and UE.TryGet(gm, "End of Day Interface") or nil
+    if not (UE.valid(w) and inViewport(w)) then
+        stats.clicksDropped = (stats.clicksDropped or 0) + 1
+        return false
+    end
+    local page = pageOf(w)
+    local who = UE.PlayerNameOf(pc) or "a guest"
+    local fn, what = nil, nil
+    if which == CLICK_CONTINUE and page == 0 and from == 0 and isEnabled(continueButton(w)) then
+        what = "moved the summary on to the XP page"
+        fn = function()
+            -- @8602: the next page, then the XP count.
+            local sw = UE.TryGet(w, "WidgetSwitcher")
+            sw:SetActiveWidgetIndex(page + 1)
+            w[EV_CONTINUE](w)
+        end
+    elseif which == CLICK_NEWDAY and page == 1 and from == 1 and isEnabled(UE.TryGet(w, NEWDAY)) then
+        what = "started the next day"
+        fn = function()
+            -- @12798: the button greyed, then the new day.
+            UE.TryGet(w, NEWDAY):SetIsEnabled(false)
+            w[EV_NEWDAY](w)
+        end
+    end
+    if not fn then
+        stats.clicksDropped = (stats.clicksDropped or 0) + 1
+        Log.debug("end of day: %s's click (%s on page %s) does not apply to the host's summary (page %s)",
+                  who, tostring(which), tostring(from), tostring(page))
+        return false
+    end
+    local run = asGuest or function(_, f) local ok, err = pcall(f) return ok, 0, err end
+    local ok, _, err = run(pc, fn)
+    if not ok then
+        Log.warn("end of day: %s's click on the summary failed on the host: %s", who, tostring(err))
+        return false
+    end
+    stats.clicks = (stats.clicks or 0) + 1
+    Log.info("end of day: %s %s", who, what)
+    -- Tell the guests at once (the page, the buttons).
+    nextHost, lastSig = 0, nil
+    return true
+end
+
 --------------------------------------------------------------------------
 -- Guest
 --------------------------------------------------------------------------
@@ -265,6 +364,12 @@ local sawSummary = false
 local warned = false
 local unlocksShown = ""      -- the unlock list the guest's summary holds, as sent
 local popupsShown = {}       -- movie genre -> true: its popup went up this summary
+local hostPage = nil         -- the page the host's summary is on, as sent
+local hostTakesClicks = false
+local mouseWas = nil         -- the guest's cursor before the summary gave it one
+local evHooked, nextEvHook = {}, 0
+local lastClick = {}         -- which -> os.clock() it was sent
+local CLICK_AGAIN = 0.5      -- s: one click, one send (the Accept key fires per frame)
 
 local function create(classPath, zOrder)
     local cls = UE.load(classPath)
@@ -351,6 +456,23 @@ local function fillUnlocks(w, list)
     end
 end
 
+--- The mouse on the summary, as the host's GameMode gives it (@8839-@9204:
+--- game and UI input, the widget focused), and back.
+local function summaryMouse(w, on)
+    local pc = UE.GetPlayerController()
+    local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    if not (UE.alive(pc) and UE.valid(wbl)) then return end
+    if on then
+        if mouseWas == nil then mouseWas = UE.TryGet(pc, "bShowMouseCursor") == true end
+        UE.TrySet(pc, "bShowMouseCursor", true)
+        pcall(function() wbl:SetInputMode_GameAndUIEx(pc, w, 0, false, false) end)
+    elseif mouseWas ~= nil then
+        UE.TrySet(pc, "bShowMouseCursor", mouseWas)
+        if not mouseWas then pcall(function() wbl:SetInputMode_GameOnly(pc, false) end) end
+        mouseWas = nil
+    end
+end
+
 local function fill(w, fields)
     for i, name in ipairs(STATS) do
         local s = fields["t" .. i]
@@ -378,7 +500,59 @@ local function fill(w, fields)
     if page and UE.valid(switcher) and tonumber(UE.TryGet(switcher, "ActiveWidgetIndex")) ~= page then
         pcall(function() switcher:SetActiveWidgetIndex(page) end)
     end
+    hostPage = page
+    -- The buttons as usable as the host's are (an older host sends no "e":
+    -- they stay greyed, it would not take the click).
+    local e = type(fields.e) == "string" and fields.e:match("^([01])([01])$") and fields.e or nil
+    hostTakesClicks = e ~= nil
+    if e and mouseWas == nil then summaryMouse(w, true) end
+    if e then
+        local want = { [continueButton(w) or false] = e:sub(1, 1) == "1", [UE.TryGet(w, NEWDAY) or false] = e:sub(2, 2) == "1" }
+        for b, on in pairs(want) do
+            if b and UE.valid(b) and isEnabled(b) ~= on then pcall(function() b:SetIsEnabled(on) end) end
+        end
+    end
     fillUnlocks(w, fields.u)
+end
+
+--- Guest: one of the summary's buttons was clicked on this screen (its
+--- event ran on our copy): the host does it.
+function DayEnd._clicked(which, widget)
+    if not UE.IsClient() or not hostTakesClicks then return false end
+    local w = summary()
+    if not (w and UE.sameObject(w, widget)) then return false end
+    local now = os.clock()
+    if lastClick[which] and now - lastClick[which] < CLICK_AGAIN then return false end
+    lastClick[which] = now
+    local from = which == CLICK_CONTINUE and 0 or 1
+    if Chan.sendAction(ACTION_DAY, { X = which, Y = hostPage or from, Z = 0 }, { Pitch = 0, Yaw = 0, Roll = 0 }) > 0 then
+        stats.clicksSent = (stats.clicksSent or 0) + 1
+        Log.info("end of day: %s - sent to the host", which == CLICK_CONTINUE and "on to the XP page" or "the next day")
+        return true
+    end
+    return false
+end
+
+--- Guest, every tick: hook the summary's two events once its class is loaded.
+function DayEnd.tickGuest(now)
+    if not UE.IsClient() or now < nextEvHook then return end
+    nextEvHook = now + 5
+    for which, name in pairs({ [CLICK_CONTINUE] = EV_CONTINUE, [CLICK_NEWDAY] = EV_NEWDAY }) do
+        local path = EV_CLASS .. name
+        local f = StaticFindObject(path)
+        local addr = nil
+        if UE.valid(f) then pcall(function() addr = f:GetAddress() end) end
+        if addr and evHooked[path] ~= addr then
+            local ok = pcall(function()
+                RegisterHook(path, function(ctx)
+                    local w = nil
+                    pcall(function() w = ctx:get() end)
+                    Log.guard("a click on the end-of-day summary", DayEnd._clicked, which, w)
+                end)
+            end)
+            if ok then evHooked[path] = addr end
+        end
+    end
 end
 
 local function showSummary(fields)
@@ -388,15 +562,16 @@ local function showSummary(fields)
         if not w then return end
         summaryPath = UE.pathOf(w)
         unlocksShown, popupsShown = "", {}
-        -- The next day is the host's to start; on this screen the buttons
-        -- would do nothing (they ask for a GameMode) - say so by greying them.
+        -- Greyed until the host says which it takes (fill, "e"): on this
+        -- screen alone they would do nothing (they ask for a GameMode).
         for _, name in ipairs(BUTTONS) do
             local b = UE.TryGet(w, name)
             if UE.valid(b) then pcall(function() b:SetIsEnabled(false) end) end
         end
+        hostTakesClicks, lastClick = false, {}
         stats.shown = stats.shown + 1
-        Log.info("end of day: the host closed the store - their summary is on your screen " ..
-                 "until they start the next day")
+        Log.info("end of day: the store is closed - the day's summary is on your screen " ..
+                 "until the next day is started")
     end
     sawSummary = true
     fill(w, fields)
@@ -405,6 +580,7 @@ end
 local function closeSummary()
     local w = summary()
     summaryPath = nil
+    summaryMouse(nil, false)
     if not w then return end
     if not UE.TryCall(w, "Close Animation and auto-destroy") then
         pcall(function() w:RemoveFromParent() end)
@@ -446,6 +622,9 @@ function DayEnd.reset()
     -- A world that is going away takes the widget with it.
     summaryPath, sawSummary = nil, false
     unlocksShown, popupsShown = "", {}
+    hostPage, hostTakesClicks, mouseWas, lastClick = nil, false, nil, {}
+    -- evHooked stays: a hook is made once per function (its address).
+    nextEvHook = 0
 end
 
 function DayEnd.init()

@@ -4251,6 +4251,9 @@ check("the host sends its end-of-day summary to the guests",
       and dayMsg:find("b=0.4000", 1, true) ~= nil, tostring(dayMsg))
 check("with what the level unlocked, as the summary's unlock widgets describe it",
       dayMsg:find("u=3.0.0,0.5.0", 1, true) ~= nil, tostring(dayMsg))
+-- Given to the guest as a host from before 1.9.7 sends it: without "e" (which
+-- buttons can be clicked), the word that it takes a guest's click.
+dayMsg = dayMsg:gsub("|e=%d%d", "")
 
 -- The guest builds the same widget and fills it in.
 local made = {}
@@ -4322,7 +4325,7 @@ check("and the video-game rows too, not the designer's 999 / $9.99 (seen in the 
       mine and tostring(mine.UI_Statistic_GameRent.shown) or "no widget")
 check("what the host's summary hides is hidden here too (\"LEVEL UP!\" when nobody levelled up)",
       mine ~= nil and mine.txt_LevelUp.Visibility == 1, mine and tostring(mine.txt_LevelUp.Visibility) or "no widget")
-check("with its buttons greyed out: the next day is the host's to start",
+check("with its buttons greyed out while the host does not say it takes a guest's click (an older host)",
       mine ~= nil and mine.UX_Button_NewDay.enabled == false and mine.UX_Button_ContinueToStats.enabled == false,
       mine and tostring(mine.UX_Button_NewDay.enabled) or "no widget")
 local box = mine and mine.HorizontalBox_LevelUpUnlock
@@ -4340,6 +4343,103 @@ check("the next update fills the same widget in, it does not open another", #mad
       ("%d widget(s)"):format(#made))
 check("nor make the unlocks or the popup again", unlocksMade == 2 and #popups == 1 and box.clears == 1,
       ("%d unlock(s), %d popup(s), %d clear(s)"):format(unlocksMade, #popups, box and box.clears or -1))
+
+-- REPORTED (1.9.6, the player on a guest): "friend says he can't close the
+-- door to start the next day either". The summary's buttons are a guest's
+-- too: as usable as the host's are, and a click runs on the host as that guest.
+H.dayClicks = { inits = 0, days = 0, input = {}, sends = {}, as = {} }
+do
+local E = H.dayClicks
+local function button(on)
+    return H.obj("UX_Button_Base_C", { __isActor = false, on = on,
+        GetIsEnabled = function(self) return self.on end, SetIsEnabled = function(self, v) self.on = v end })
+end
+hostSummary.UX_Button_ContinueToStats = button(true)
+hostSummary.UX_Button_NewDay = button(false)
+hostSummary.WidgetSwitcher.SetActiveWidgetIndex = function(self, i) self.ActiveWidgetIndex = i end
+hostSummary["Init Animation XP Fct"] = function() E.inits = E.inits + 1 end
+hostSummary["Go to Next day event"] = function() E.days = E.days + 1 end
+H.theWorld.NetDriver.ServerConnection = nil
+UE.beginFrame()
+sentBefore = #sentStrings
+DayEnd.tickHost(7001)
+local withButtons = sentStrings[#sentStrings]
+check("the host says which of its summary's buttons can be clicked (Continue yes, New Day not yet)",
+      #sentStrings > sentBefore and withButtons:find("e=10", 1, true) ~= nil, tostring(withButtons))
+local wbl = H.staticObjects["/Script/UMG.Default__WidgetBlueprintLibrary"]
+wbl.SetInputMode_GameAndUIEx = function(_, _, w) E.input[#E.input + 1] = w and "ui" or "ui-nil" end
+wbl.SetInputMode_GameOnly = function() E.input[#E.input + 1] = "game" end
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE.beginFrame()
+local guestPc = UE.GetPlayerController()
+local cursorWas = guestPc and guestPc.bShowMouseCursor
+E.guestPc, E.cursorWas = guestPc, cursorWas
+if guestPc then guestPc.bShowMouseCursor = false end
+H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, withButtons)
+Chan.pump()
+check("a guest's Continue is usable as the host's is, New Day greyed as the host's is, with the mouse to click",
+      mine.UX_Button_ContinueToStats.enabled == true and mine.UX_Button_NewDay.enabled == false
+      and guestPc ~= nil and guestPc.bShowMouseCursor == true and E.input[1] == "ui",
+      ("continue %s, new day %s, cursor %s, input %s"):format(tostring(mine.UX_Button_ContinueToStats.enabled),
+      tostring(mine.UX_Button_NewDay.enabled), tostring(guestPc and guestPc.bShowMouseCursor), tostring(E.input[1])))
+local realSendAction = Chan.sendAction
+Chan.sendAction = function(code, loc, rot) E.sends[#E.sends + 1] = { code = code, x = loc.X, y = loc.Y } return 1 end
+DayEnd.tickGuest(8000)
+local evContinue = "/Game/VideoStore/core/widget/dayUI/UI_EndOfTheDay.UI_EndOfTheDay_C:Init Animation XP Fct"
+local evNewDay = "/Game/VideoStore/core/widget/dayUI/UI_EndOfTheDay.UI_EndOfTheDay_C:Go to Next day event"
+E.evContinue, E.evNewDay = evContinue, evNewDay
+H.staticObjects[evContinue] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xDA01 end })
+H.staticObjects[evNewDay] = H.obj("Function", { __isActor = false, GetAddress = function() return 0xDA02 end })
+DayEnd.tickGuest(8006)
+check("the guest hooks the two events the summary's buttons run (Blueprint events of the widget)",
+      H.hooks[evContinue] ~= nil and H.hooks[evNewDay] ~= nil)
+H.hooks[evContinue]({ get = function() return mine end })
+H.hooks[evContinue]({ get = function() return mine end })
+check("a guest's Continue goes to the host once, as action 27 from page 0",
+      #E.sends == 1 and E.sends[1].code == 27 and E.sends[1].x == 1 and E.sends[1].y == 0,
+      ("%d send(s), code %s x %s y %s"):format(#E.sends, tostring(E.sends[1] and E.sends[1].code),
+      tostring(E.sends[1] and E.sends[1].x), tostring(E.sends[1] and E.sends[1].y)))
+local otherWidget = summaryWidget()
+H.hooks[evNewDay]({ get = function() return otherWidget end })
+check("and a summary not the host's copy sends nothing", #E.sends == 1, ("%d send(s)"):format(#E.sends))
+Chan.sendAction = realSendAction
+
+-- HOST: the click, as the game's own Accept rule has it (bp/UI_EndOfTheDay
+-- @1535-@1887): only the button of the page the host's summary is on, only
+-- while it is enabled there.
+H.theWorld.NetDriver.ServerConnection = nil
+UE.beginFrame()
+local function asGuest(pc, fn) E.as[#E.as + 1] = pc local ok, err = pcall(fn) return ok, 0, err end
+local ranContinue = DayEnd.onGuest(rpcGuestPC, { X = 1, Y = 0, Z = 0 }, asGuest)
+check("the host runs a guest's Continue on its own summary, as that guest: the XP page and its count",
+      ranContinue == true and hostSummary.WidgetSwitcher.ActiveWidgetIndex == 1 and E.inits == 1
+      and E.as[1] == rpcGuestPC, ("ran %s, page %s, %d XP count(s)"):format(tostring(ranContinue),
+      tostring(hostSummary.WidgetSwitcher.ActiveWidgetIndex), E.inits))
+local again = DayEnd.onGuest(rpcGuestPC, { X = 1, Y = 0, Z = 0 }, asGuest)
+check("a second Continue (two players, or a late one) does not move it on twice",
+      again == false and hostSummary.WidgetSwitcher.ActiveWidgetIndex == 1 and E.inits == 1,
+      ("ran %s, page %s"):format(tostring(again), tostring(hostSummary.WidgetSwitcher.ActiveWidgetIndex)))
+local early = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest)
+check("New Day before the XP has counted up (its button not yet enabled on the host) does nothing",
+      early == false and E.days == 0, tostring(early))
+hostSummary.UX_Button_NewDay.on = true       -- Unlock Button Continue (@6793)
+local stale = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 0, Z = 0 }, asGuest)
+check("a New Day clicked from another page than the host's is not taken for this one", stale == false and E.days == 0,
+      tostring(stale))
+local newDay = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest)
+check("a guest starts the next day on the host: the button greyed, the game's Go to Next day event, as that guest",
+      newDay == true and E.days == 1 and hostSummary.UX_Button_NewDay.on == false and E.as[2] == rpcGuestPC,
+      ("ran %s, %d new day(s)"):format(tostring(newDay), E.days))
+check("and only once", DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest) == false and E.days == 1)
+hostSummary.IsInViewport = function() return false end
+check("with no summary up on the host a summary click is ignored",
+      DayEnd.onGuest(rpcGuestPC, { X = 1, Y = 0, Z = 0 }, asGuest) == false and E.inits == 1)
+hostSummary.IsInViewport = function() return true end
+hostSummary.WidgetSwitcher.ActiveWidgetIndex = 0
+hostSummary.UX_Button_ContinueToStats, hostSummary.UX_Button_NewDay = nil, nil
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE.beginFrame()
+end
 
 -- The host starts the next day.
 H.theWorld.NetDriver.ServerConnection = nil
@@ -4365,6 +4465,12 @@ local b = made[2]
 check("the guest's summary closes the game's way and the new-day banner plays",
       mine ~= nil and mine.closed == true and b ~= nil and b.animated == true
       and b.txt_day.Text:ToString() == "Saturday 13", b and tostring(b.animated) or "no banner")
+check("and the guest's mouse is given back to the game",
+      H.dayClicks.guestPc ~= nil and H.dayClicks.guestPc.bShowMouseCursor == false and H.dayClicks.input[#H.dayClicks.input] == "game",
+      ("cursor %s, input %s"):format(tostring(H.dayClicks.guestPc and H.dayClicks.guestPc.bShowMouseCursor), tostring(H.dayClicks.input[#H.dayClicks.input])))
+if H.dayClicks.guestPc then H.dayClicks.guestPc.bShowMouseCursor = H.dayClicks.cursorWas end
+H.staticObjects[H.dayClicks.evContinue], H.staticObjects[H.dayClicks.evNewDay] = nil, nil
+H.dayClicks = nil
 
 -- REPORTED (16 Oct 2026): from day 2 on the guest woke up in the store. The
 -- morning puts only the host at the start zone; once the host is there, the
@@ -10277,9 +10383,98 @@ check("the guest's back door is made usable, swings open 25 degrees and knocks, 
 -- The dealer leaves: Force Close Door.
 M._play("35\tDoor_Backstore_C\t2582.0,-2659.5,-30.0\t0,0")
 check("and shuts when the host's does", D.calls[4] == "toggle false,0", tostring(D.calls[4]))
+-- The coiling back-alley door's own Toggle Door destroys its meshes: never played.
+local coiling = H.obj("Door_BackAlley_Coiling_C", { K2_GetActorLocation = function() return { X = 10, Y = 10, Z = 0 } end,
+    ["Toggle Door"] = function() D.calls[#D.calls + 1] = "COILING" end })
+local realFind2 = UE.findAll
+UE.findAll = function(short)
+    if short == "Door_BackAlley_Coiling_C" then return { coiling } end
+    return realFind2(short)
+end
+M._play("35\tDoor_BackAlley_Coiling_C\t10.0,10.0,0.0\t1,0")
+check("the coiling back-alley door is never swung by a mirrored line (its Toggle Door destroys it)",
+      #D.calls == 4, table.concat(D.calls, " | "))
+UE.findAll = realFind2
+-- The front door's "close the store" prompt (Toggle 3D Widget), mirrored too.
+local frontGuest = H.obj("Door_FrontDoor_C", { K2_GetActorLocation = function() return { X = 1734, Y = -784, Z = 50 } end,
+    ["Toggle 3D Widget"] = function(_, on) D.calls[#D.calls + 1] = "prompt " .. tostring(on) end })
+UE.findAll = function(short)
+    if short == "Door_FrontDoor_C" then return { frontGuest } end
+    return realFind2(short)
+end
+M._play("38\tDoor_FrontDoor_C\t1734.0,-784.0,50.0\t1")
+check("the front door's close-the-store prompt shows on the guest when the host's does",
+      D.calls[5] == "prompt true", tostring(D.calls[5]))
+UE.findAll = realFind2
 UE.IsServer, UE.IsClient, Chan.isReady, Chan.broadcast, UE.findAll =
     D.real.isServer, D.real.isClient, D.real.ready, D.real.broadcast, D.real.findAll
 M.reset()
+end
+
+do
+print("\n-- every door on a guest as the host's: open or shut, usable (doors.lua) --")
+-- REPORTED (1.9.6, the player on a guest): "friend says he can't close the
+-- door to start the next day". A guest's front door is never bound to the
+-- weather (its BeginPlay timer needs a GameMode): never usable, no prompt.
+-- And the host's front door stands open all day; a late guest's was shut, so
+-- its replayed click went through the host's doorway.
+local Doors = require("doors")
+local Chan = require("rpcchan")
+local R = { isServer = UE.IsServer, isClient = UE.IsClient, ready = Chan.isReady, broadcast = Chan.broadcast,
+            findAll = UE.findAll, standalone = UE.IsStandalone }
+local sent, calls = {}, {}
+local function door(cls, at, st)
+    return H.obj(cls, { K2_GetActorLocation = function() return at end,
+        Open = st.open, ["Half Open"] = st.half, Interactable = st.usable,
+        Widget3D = H.obj("WidgetComponent", { __isActor = false, IsVisible = function() return st.prompt end }),
+        GetFullName = function() return cls .. " /Game/Maps/Store." .. cls .. "_1" end,
+        ["Toggle Door"] = function(self, open, angle) calls[#calls + 1] = "toggle " .. tostring(open) .. "," .. ("%g"):format(angle) self.Open = open end,
+        ["Set Interactable"] = function(self, on) calls[#calls + 1] = "usable " .. tostring(on) self.Interactable = on end,
+        ["Toggle 3D Widget"] = function(_, on) calls[#calls + 1] = "prompt " .. tostring(on) st.prompt = on end })
+end
+local hostDoors = {
+    door("Door_FrontDoor_C", { X = 1734, Y = -784, Z = 50 }, { open = true, half = false, usable = true, prompt = true }),
+    door("Door_BackAlley_Coiling_C", { X = 10, Y = 10, Z = 0 }, { open = false, half = false, usable = false, prompt = false }),
+}
+UE.IsServer, UE.IsStandalone = function() return true end, function() return false end
+Chan.isReady = function() return true end
+Chan.broadcast = function(t, f) sent[#sent + 1] = { t = t, f = f } return 1 end
+UE.findAll = function(short) if short == "Door_C" then return hostDoors end return R.findAll(short) end
+Doors.reset()
+Doors.tickHost(100)
+local msg = sent[#sent]
+check("the host sends each door's state: the front door open, usable, its prompt shown; the coiling door left out",
+      msg ~= nil and msg.t == "doors" and msg.f.n == "1" and msg.f.d1 == "1734;-784;50;1011",
+      msg and (tostring(msg.f.n) .. " " .. tostring(msg.f.d1)) or "nothing sent")
+Doors.tickHost(100.5)
+Doors.tickHost(101.2)
+check("and not again while nothing changed (a few seconds on, it does: a guest who just joined)", #sent == 1,
+      ("%d message(s)"):format(#sent))
+Doors.tickHost(106.5)
+check("every few seconds anyway", #sent == 2, ("%d message(s)"):format(#sent))
+-- GUEST: its front door was shut, unusable, no prompt.
+UE.IsServer, UE.IsClient = function() return false end, function() return true end
+local guestFront = door("Door_FrontDoor_C", { X = 1734, Y = -784, Z = 50 }, { open = false, half = false, usable = false, prompt = false })
+UE.findAll = function(short) if short == "Door_C" then return { guestFront } end return R.findAll(short) end
+Doors._onDoors(msg.f)
+check("a guest's front door is opened as the host's (its own swing), made usable, its prompt shown",
+      calls[1] == "toggle true,0" and calls[2] == "usable true" and calls[3] == "prompt true" and #calls == 3,
+      table.concat(calls, " | "))
+Doors._onDoors(msg.f)
+check("a door already as the host's is left alone", #calls == 3, table.concat(calls, " | "))
+local backGuest = door("Door_Backstore_C", { X = 2582, Y = -2660, Z = -30 }, { open = false, half = false, usable = false, prompt = false })
+UE.findAll = function(short) if short == "Door_C" then return { guestFront, backGuest } end return R.findAll(short) end
+local before = #calls
+Doors._onDoors({ n = "1", d1 = "2582;-2660;-30;1110" })
+check("a half-open door (the dealer's back door) opens the same crack, 25 degrees, and is usable",
+      calls[before + 1] == "toggle true,25" and calls[before + 2] == "usable true", table.concat(calls, " | ", before + 1))
+before = #calls
+Doors._onDoors({ n = "1", d1 = "5000;5000;0;1011" })
+check("a door the guest has no copy of nearby is left (no other door is moved)", #calls == before,
+      table.concat(calls, " | ", before + 1))
+UE.IsServer, UE.IsClient, Chan.isReady, Chan.broadcast, UE.findAll, UE.IsStandalone =
+    R.isServer, R.isClient, R.ready, R.broadcast, R.findAll, R.standalone
+Doors.reset()
 end
 
 -- --------------------------------------------------------------- verdict --
