@@ -95,6 +95,7 @@ local facing = {}
 -- ("crouch" | "air") and since when it is in the air (see "Crouching and
 -- jumping"). Up here for holdPlacement too.
 local standHalf, posed, airSince = {}, {}, {}
+local fed = {}          -- pawn full name -> { inst = address, bad = true?, [property] = last written } ("CHEAPER A TICK")
 -- Full names of figures dressed for the character screen (charscreen.lua):
 -- not pawns, so the poll's clean-up would forget their hair otherwise.
 local figures = {}
@@ -561,7 +562,8 @@ end
 local function crouchRise(pawn, key)
     local capsule = UE.TryGet(pawn, "CapsuleComponent")
     local half = nil
-    if UE.alive(capsule) then pcall(function() half = capsule:GetScaledCapsuleHalfHeight() end) end
+    -- A component: valid, not alive (three engine calls a tick for nothing).
+    if UE.valid(capsule) then pcall(function() half = capsule:GetScaledCapsuleHalfHeight() end) end
     if type(half) ~= "number" or half <= 0 then return 0.0 end
     if UE.TryGet(pawn, "bIsCrouched") ~= true then standHalf[key] = half end
     return (standHalf[key] or half) - half
@@ -1205,6 +1207,48 @@ local function wearHeight(mesh, key, look)
     heights[key] = cs
 end
 
+--[[
+    EYES AT THE BODY'S HEIGHT. REPORTED: "the character scaling is working but
+    not camera height" - from the host's screen the view looked UP at a tall
+    guest. The body is scaled from its feet (wearHeight), but the player's own
+    first-person Camera stayed where the class puts it: Player_Character's
+    Camera is a child of the capsule at relative Z 60 (bp json
+    Camera_GEN_VARIABLE), and under it SpringArm > Lag offset > the hold and
+    inventory sockets (SCS tree), so what a player carries moves with it. The
+    capsule's standing half-height is 90 (measured), so the eye is 150 cm off
+    the floor, and a body scaled by cs has its eyes at 150 * cs. The camera
+    goes up or down by the difference, measured from the floor; the capsule is
+    left alone. A crouch shrinks the capsule and lowers it with the camera
+    under it, so the offset holds crouched too.
+    Only on foot: at a machine the game glides the pawn so that the default
+    camera lands on the machine's own view (movement mode None, see "AT A
+    MACHINE"), so there the camera goes back to the class's 60.
+    Clamped: the creator's heights are 85-110 % (-22 to +15 cm); a look from
+    elsewhere is held to EYE_DOWN_MAX / EYE_UP_MAX, so a camera never rises
+    into the door frames (about 210 cm) or the store's ceiling.
+]]
+local CAM_Z        = 60.0     -- cm: the Camera's own relative Z (class default)
+local EYE_FLOOR    = 150.0    -- cm from the floor to that camera, standing (90 + 60)
+local EYE_UP_MAX   = 25.0     -- cm: an eye at most 175 cm up
+local EYE_DOWN_MAX = 40.0     -- cm: an eye at least 110 cm up
+-- Not a pop at a machine: the offset eases to 0 as the glide starts and back
+-- when the player walks off - every frame, from the pawns' own tick (the
+-- turning hook below), exponentially, so it is the same curve at any frame
+-- rate: 63 % of the way in EYE_TAU, all but a hair in ~0.4 s, snapped when
+-- under EYE_SNAP. The 10 Hz Bodies tick only works out where to go, and
+-- eases there itself only when no frame hook runs.
+local EYE_TAU      = 0.12     -- s
+local EYE_SNAP     = 0.2      -- cm
+local EYE_DT_MAX   = 0.1      -- s: a hitch eases no further than a tenth of a second
+local EYE_HOOK_GONE = 0.3     -- s without a pawn tick: no frame hook, the 10 Hz tick eases
+
+--- How far a body of Character Scale `cs` has its eyes above a default one's.
+local function eyeLift(cs)
+    cs = tonumber(cs)
+    if not (cs and cs > 0.5 and cs < 1.5) then return 0.0 end
+    return math.max(-EYE_DOWN_MAX, math.min(EYE_UP_MAX, EYE_FLOOR * (cs - 1.0)))
+end
+
 --- This pawn's own hair / beard / glasses component, found again by path
 --- (never kept as a pointer), made when `create` and it has none.
 local function headPiece(pawn, key, mesh, slot, create)
@@ -1505,11 +1549,12 @@ local function keepFeetDown(pawn, key)
     if base and near(base.Z, want.Z) and near(base.X, want.X) and near(base.Y, want.Y) then return end
     UE.TrySet(pawn, "BaseTranslationOffset", want)
     local comp = UE.TryGet(pawn, "Mesh")
-    if UE.alive(comp) then setRelLocation(comp, want) end
+    if UE.valid(comp) then setRelLocation(comp, want) end      -- a component: valid, not alive (see "CHEAPER A TICK")
 end
 
 local function switchPose(pawn, key, want)
     posed[key] = want
+    fed[key] = nil      -- SetAnimClass below makes a new animation instance
     local mesh = UE.TryGet(pawn, "Mesh")
     if not UE.alive(mesh) then return end
     if want then
@@ -1541,20 +1586,43 @@ local function holdPose(pawn, key, now)
     Safety.guard(RISKY_OP, switchPose, pawn, key, want)
 end
 
+--[[
+    CHEAPER A TICK. MEASURED (host, rt.prof): feedAnimation 0.67 ms a tick
+    for ONE remote body - every engine call from Lua costs tens of
+    microseconds (UE.alive alone is three: IsActorBeingDestroyed and two
+    flag reads, for a component that is no actor). So: the mesh is checked
+    with UE.valid; the animation instance's class is checked once per
+    instance (by address), not by name every tick; and a value is written
+    only when it changed from what this wrote last - nothing else writes
+    these on a player (the blueprint's own update stops at its AI cast).
+    A new instance (switchPose, a new body) starts the book again.
+]]
 local function feedAnimation(pawn, key)
     local speed = speedOf(pawn) or 0.0
     local mesh = UE.TryGet(pawn, "Mesh")
-    if not UE.alive(mesh) then return speed end
+    if not UE.valid(mesh) then return speed end
     local inst = nil
     pcall(function() inst = mesh:GetAnimInstance() end)
-    if not UE.valid(inst) or UE.ClassNameOf(inst) ~= "AnimBP_Base_C" then return speed end
-    UE.TrySet(inst, "Speed", speed)
+    if not UE.valid(inst) then return speed end
+    local ia = addressOf(inst)
+    local book = key and fed[key] or nil
+    if not book or book.inst ~= ia then
+        book = { inst = ia }
+        if UE.ClassNameOf(inst) ~= "AnimBP_Base_C" then book.bad = true end
+        if key then fed[key] = book end
+    end
+    if book.bad then return speed end
+    local function put(name, v, tol)
+        local old = book[name]
+        if old ~= nil and (old == v or (tol and math.abs(old - v) < tol)) then return end
+        if UE.TrySet(inst, name, v) then book[name] = v end
+    end
+    put("Speed", speed, 0.5)
     -- A shorter body's legs take shorter steps: the town's own rate is its
     -- walk speed over its Character Scale.
     local stride = WALK_CYCLE_SPEED * ((key and heights[key]) or 1.0)
-    UE.TrySet(inst, "Scale Character Play Rate",
-              speed > 2 and math.max(0.5, math.min(2.5, speed / stride)) or 1.0)
-    UE.TrySet(inst, "Is Holding Something", carrying(pawn))
+    put("Scale Character Play Rate", speed > 2 and math.max(0.5, math.min(2.5, speed / stride)) or 1.0, 0.005)
+    put("Is Holding Something", carrying(pawn))
     -- Standing still is 0.5, not the 0 nobody writes (see "Which way the
     -- body faces"); a body the turning is turning gets its value per frame.
     local st = facing[addressOf(pawn) or 0]
@@ -1630,7 +1698,7 @@ local function wrap(a) return (a + 180.0) % 360.0 - 180.0 end
 --- The head looks where its player looks: a point along the view. And the
 --- legs step round while the body turns on the spot (turn: degrees still to
 --- go, or nil).
-local function aimHead(pawn, at, yaw, turn)
+local function aimHead(pawn, at, yaw, turn, lift)
     local mesh = UE.TryGet(pawn, "Mesh")
     local inst = nil
     if UE.valid(mesh) then pcall(function() inst = mesh:GetAnimInstance() end) end
@@ -1644,7 +1712,7 @@ local function aimHead(pawn, at, yaw, turn)
     UE.TrySet(inst, "Look At Pos", {
         X = at.X + math.cos(p) * math.cos(y) * LOOK_AHEAD,
         Y = at.Y + math.cos(p) * math.sin(y) * LOOK_AHEAD,
-        Z = at.Z + EYE_HEIGHT + math.sin(p) * LOOK_AHEAD })
+        Z = at.Z + EYE_HEIGHT + (lift or 0.0) + math.sin(p) * LOOK_AHEAD })
 end
 
 --- One remote pawn, one frame (the ReceiveTick hook).
@@ -1705,8 +1773,66 @@ local function turnFrame(pawn)
             end)
         end
     end
-    aimHead(pawn, at, view, st.turning and wrap(view - st.body) or nil)
+    -- From this body's own eyes (see "EYES AT THE BODY'S HEIGHT").
+    aimHead(pawn, at, view, st.turning and wrap(view - st.body) or nil,
+            eyeLift(st.key and heights[st.key]))
 end
+
+local eyeWant = nil        -- Z the own camera is easing to; nil once there
+local eyeFrameAt = nil     -- os.clock() of the last ease step
+local eyeHookAt = nil      -- os.clock() the pawns' frame hook last ran
+
+--- One step of the ease, `t` = os.clock() (see EYE_TAU).
+local function eyeFrame(pawn, t)
+    if not eyeWant then return end
+    local cam = UE.TryGet(pawn, "Camera")
+    local rel = UE.valid(cam) and UE.vec(UE.TryGet(cam, "RelativeLocation")) or nil
+    if not rel then return end
+    local dt = eyeFrameAt and math.max(0.0, math.min(EYE_DT_MAX, t - eyeFrameAt)) or (1.0 / 60.0)
+    eyeFrameAt = t
+    local diff = eyeWant - rel.Z
+    local z
+    if math.abs(diff) < EYE_SNAP then
+        z, eyeWant, eyeFrameAt = eyeWant, nil, nil
+    else
+        z = eyeWant - diff * math.exp(-dt / EYE_TAU)
+    end
+    pcall(UE.withHit, function(hit)
+        cam:K2_SetRelativeLocation({ X = rel.X, Y = rel.Y, Z = z }, false, hit, false)
+    end)
+end
+
+--- This player's own camera at their chosen height (see "EYES AT THE BODY'S
+--- HEIGHT"), from the 10 Hz tick: where it should be. With `now` the frames
+--- ease it there (eyeFrame), or this tick does when no frame hook runs;
+--- without it (tests), straight there. Most ticks it only reads.
+local function ownEyes(pawn, now)
+    local cam = UE.TryGet(pawn, "Camera")
+    if not UE.valid(cam) then return end
+    local look = looks[pawnId(pawn) or -1]
+    local mode = nil
+    local move = UE.TryGet(pawn, "CharacterMovement")
+    if UE.valid(move) then mode = tonumber(UE.TryGet(move, "MovementMode")) end
+    local onFoot = mode == nil or mode == MOVE_WALKING or mode == MOVE_FALLING
+    local want = CAM_Z + ((onFoot and look) and eyeLift(look.cs) or 0.0)
+    local rel = UE.vec(UE.TryGet(cam, "RelativeLocation"))
+    if not rel then return end
+    if math.abs(rel.Z - want) < EYE_SNAP then eyeWant = nil return end
+    if not now then
+        eyeWant = nil
+        pcall(UE.withHit, function(hit)
+            cam:K2_SetRelativeLocation({ X = rel.X, Y = rel.Y, Z = want }, false, hit, false)
+        end)
+        return
+    end
+    local t = os.clock()
+    if eyeWant == nil then eyeFrameAt = t end      -- the curve starts now
+    eyeWant = want
+    if not (eyeHookAt and t - eyeHookAt < EYE_HOOK_GONE) then eyeFrame(pawn, t) end
+end
+Bodies._ownEyes = ownEyes      -- tests
+Bodies._eyeLift = eyeLift      -- tests
+Bodies._eyeFrame = function(pawn, t) eyeHookAt = t eyeFrame(pawn, t) end   -- tests: a frame of the hook
 
 -- Not Safety.guard per frame: it flushes the crash record to disk twice a
 -- call. Only property reads and writes run here, and the bodies' own switch
@@ -1744,12 +1870,30 @@ local function hookTurning(now)
     if not addr or addr == turnHooked then return end
     local ok = pcall(function()
         RegisterHook(TURN_HOOK, function(ctx)
-            if turnOff or next(facing) == nil then return end
+            eyeHookAt = os.clock()
+            local idle = turnOff or next(facing) == nil
+            if idle and not eyeWant then return end
             local pawn = nil
             pcall(function() pawn = ctx:get() end)
             if not pawn then return end
-            if addressOf(pawn) ~= myAddress then return turnOne(pawn) end
+            local mine = addressOf(pawn) == myAddress
+            -- This player's own camera height, a frame of its ease.
+            if mine and eyeWant then pcall(eyeFrame, pawn, eyeHookAt) end
+            if idle then return end
+            if not mine then return turnOne(pawn) end
             if not othersFromMine then return end
+            if not UE.IsServer() then
+                -- A guest: the other pawns have no controller here; found by
+                -- their path (turnTick keeps it), their own tick is stopped
+                -- (guestinput.lua stopRemoteTicks).
+                for addr, st in pairs(facing) do
+                    if addr ~= myAddress and st.path then
+                        local other = UE.findObject(st.path)
+                        if other and addressOf(other) == addr then turnOne(other) end
+                    end
+                end
+                return
+            end
             for _, pc in ipairs(UE.GetAllPlayerControllers()) do
                 local other = nil
                 pcall(function() other = pc.Pawn end)
@@ -1784,6 +1928,7 @@ local function turnTick(pawn, key, speed)
     st.speed = speed
     st.base = (placedRot[key] and placedRot[key].Yaw) or -90.0
     st.key = key
+    st.path = st.path or UE.pathOf(pawn)
     local mesh = UE.TryGet(pawn, "Mesh")
     local inst = nil
     if UE.valid(mesh) then pcall(function() inst = mesh:GetAnimInstance() end) end
@@ -1810,10 +1955,16 @@ function Bodies.tick(now)
     -- and which way the body faces, every tick (feedAnimation, keepInHands,
     -- turnTick).
     myAddress = addressOf(mine)
+    -- Every tick, so a new look, a respawned pawn or a level load is caught.
+    pcall(ownEyes, mine, now)
     local turning = cfg.NaturalTurning ~= false and not Safety.isBlocked(RISKY_OP)
     if not turning then facing = {} end
-    othersFromMine = UE.IsServer()
-    if turning then hookTurning(now) end
+    -- The host stops guests' pawn ticks, and a guest the others' (guestinput.lua).
+    othersFromMine = UE.IsServer() or require("guestinput").remoteTicksStopped()
+    -- Hooked even with turning off (the own camera's ease rides the same
+    -- frame), but never once the hook is blocked as risky: then the 10 Hz
+    -- tick eases the camera instead.
+    if turning or not Safety.isBlocked(RISKY_OP) then hookTurning(now) end
     local seen = {}
     -- (Prof.lap: rt.prof tells these steps apart. Nothing when it is off.)
     local m = Prof.on and Prof.clock() or nil
@@ -1917,7 +2068,7 @@ function Bodies.tick(now)
     -- host's pawn each time the guest leaves network range: it comes back as
     -- a new actor under a new name, and is dressed again as one.
     for _, book in ipairs({ dressed, placed, placedRot, anim, wearing, localLook, headComps, handsOn,
-                            standHalf, posed, airSince }) do
+                            standHalf, posed, airSince, fed }) do
         for key in pairs(book) do
             if not present[key] and not figures[key] then book[key] = nil end
         end
@@ -2104,10 +2255,25 @@ function Bodies.retry()
 end
 
 --- A session ended: the looks were the host's choice for that session.
+--- The session is over (main.lua calls reset on the way back to single
+--- player): this player's own camera back at the class's height, so nothing
+--- stays raised or lowered where no look is worn.
+local function eyesHome()
+    eyeWant, eyeFrameAt = nil, nil
+    local cam = UE.TryGet(UE.GetPawn(), "Camera")
+    local rel = UE.valid(cam) and UE.vec(UE.TryGet(cam, "RelativeLocation")) or nil
+    if not rel or math.abs(rel.Z - CAM_Z) <= 0.01 then return end
+    pcall(UE.withHit, function(hit)
+        cam:K2_SetRelativeLocation({ X = rel.X, Y = rel.Y, Z = CAM_Z }, false, hit, false)
+    end)
+end
+Bodies._eyesHome = eyesHome    -- tests
+
 function Bodies.reset()
+    pcall(eyesHome)
     Bodies.retry()
     looks, usedDonor, headComps, nextLookSend = {}, {}, {}, 0
-    facing, myAddress, heights = {}, nil, {}
+    facing, myAddress, heights, fed = {}, nil, {}, {}
 end
 
 function Bodies.init(config)

@@ -11,6 +11,7 @@ local PREFIX = "[RewindTogether] "
 -- back to whoever asked for it. nil in every normal install: the bridge only
 -- exists when its enable file does.
 local capture = nil
+local sink = nil            -- sharelog.lua's listener, if any
 
 local LOG_PATH     = "RewindTogether.log"
 local MAX_LOG_BYTES = 4 * 1024 * 1024
@@ -59,6 +60,7 @@ end
 -- count is reported when something different finally happens - so nothing is
 -- silently lost, it is just not written down a thousand times.
 local lastLine   = nil
+local lastLevel  = "info"    -- the repeated line's own level: its notice says it at that level
 local repeatCount = 0
 local REPEAT_LIMIT = 3
 
@@ -73,8 +75,10 @@ end
 
 local function flushRepeats()
     if repeatCount > REPEAT_LIMIT then
-        write(("%s[WARN] (the message above repeated %d more times)")
-              :format(PREFIX, repeatCount - REPEAT_LIMIT))
+        -- At the repeated line's level: an INFO said again is not a warning
+        -- (seen live after "conversation: ... shown on their screen, not here").
+        write(("%s[%s] (the message above repeated %d more times)")
+              :format(PREFIX, lastLevel:upper(), repeatCount - REPEAT_LIMIT))
     end
     repeatCount = 0
 end
@@ -90,12 +94,19 @@ local function emit(level, fmt, ...)
         if repeatCount > REPEAT_LIMIT then return end
     else
         flushRepeats()
-        lastLine = line
+        lastLine, lastLevel = line, level
         repeatCount = 1
     end
 
     write(line)
+    -- sharelog.lua: a guest who chose to share their log with the host. A
+    -- table insert; it never logs, so it cannot come back here.
+    if sink then pcall(sink, level, line, os.date("%H:%M:%S")) end
 end
+
+--- One listener for every line written (sharelog.lua).
+function Log.sink(fn) sink = fn end
+Log._flushRepeats = flushRepeats      -- tests
 
 function Log.error(fmt, ...) emit("error", fmt, ...) end
 function Log.warn(fmt, ...)  emit("warn",  fmt, ...) end

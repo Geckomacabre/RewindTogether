@@ -310,6 +310,13 @@ Together' on my Discord profile", with what Discord last accepted). Checked agai
 Discord app in October 2026: it accepted the activity as "Rewind Together", with the `logo`
 asset resolved and the button URL attached.
 
+**Share my log with the host.** Diagnostics > "Send my Rewind Together log to the host while
+I'm in their store" sets `Config.ShareLogWithHost` in the installed mod's `config.lua`
+(`ModConfigFile`): only that one line changes, the rest of the player's file stays byte for byte,
+and a file without the line gets it above `return Config`. The mod (`sharelog.lua`) then sends
+the guest's warnings and errors, scrubbed of paths, user names and Steam IDs, to the host's
+`Binaries\Win64\RewindTogether.guest-<name>.log`. Off by default.
+
 ---
 
 ## The contract (docs\LAUNCHER_CONTRACT.md)
@@ -432,7 +439,7 @@ and no tunnel, and is meant for LAN or VPN.
 
 ---
 
-## Tests (`RewindTogether.Launcher.Tests`, xUnit, 259 tests)
+## Tests (`RewindTogether.Launcher.Tests`, xUnit, 264 tests)
 
 * **VDF / ACF parsing** (fixture text): current and legacy `libraryfolders.vdf`, escapes,
   comments, malformed input; locating the game across fake libraries; custom `installdir`; manual

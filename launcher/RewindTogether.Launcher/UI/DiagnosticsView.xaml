@@ -66,6 +66,10 @@
                             <TextBlock Style="{StaticResource Body}" Text="Show &quot;Playing Rewind Together&quot; on my Discord profile" />
                         </CheckBox>
                         <TextBlock Text="{Binding DiscordStatusText}" Style="{StaticResource Dim}" FontSize="12.5" Margin="0,6,0,0" TextWrapping="Wrap" />
+                        <CheckBox Style="{StaticResource Switch}" Margin="0,10,0,0" IsChecked="{Binding ShareLogWithHost}">
+                            <TextBlock Style="{StaticResource Body}" TextWrapping="Wrap" Text="Send my Rewind Together log to the host while I'm in their store - helps them report bugs" />
+                        </CheckBox>
+                        <TextBlock Text="Warnings and errors only, without folder paths, user names or Steam IDs. Never your saves." Style="{StaticResource Dim}" FontSize="12.5" Margin="0,6,0,0" TextWrapping="Wrap" />
 
                         <TextBlock Text="MOD LIST ADDRESS (CATALOG URL) - leave empty for the built-in list" Style="{StaticResource Eyebrow}" Margin="0,16,0,5" />
                         <TextBox AutomationProperties.Name="Catalog URL" Text="{Binding CatalogUrl, UpdateSourceTrigger=PropertyChanged}" Tag="https://.../catalog.json" />

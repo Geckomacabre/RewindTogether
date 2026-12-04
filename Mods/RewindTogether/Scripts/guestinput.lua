@@ -54,9 +54,11 @@ local GuestInput = {}
 -- Code -> what the guest pressed and the event that handles it on the pawn.
 local ACTIONS = {
     [1] = { key = "LeftMouseButton",  label = "primary (LMB)",
-            event = "InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20" },
+            event = "InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20",
+            endEvent = "InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_21" },
     [2] = { key = "RightMouseButton", label = "use / pick up (RMB)",
-            event = "InpActEvt_Input_Secondary-Trigger_K2Node_EnhancedInputActionEvent_23" },
+            event = "InpActEvt_Input_Secondary-Trigger_K2Node_EnhancedInputActionEvent_23",
+            endEvent = "InpActEvt_Input_Secondary-Trigger_K2Node_EnhancedInputActionEvent_24" },
     [3] = { key = "E", label = "hand tool (E)",
             event = "InpActEvt_Input_Use_K2Node_EnhancedInputActionEvent_1" },
     [4] = { key = "V", label = "move tool (V)",
@@ -367,6 +369,31 @@ local SAME_PRESS_S = 0.06    -- s between firings of one press, when frames cann
 
 local SAME_FRAME_S = 0.002  -- s: firings this close are the same frame's (its three sibling events)
 
+--[[
+    LET GO IN BETWEEN. With the button's own Completed event hooked too
+    (Player_Character _21 / _24, ETriggerEvent::Completed - the game's own
+    "let go"), a firing is a new press exactly when the button was let go
+    since the last press: what the game itself counts, at any frame rate. A
+    held button never fires Completed, so a long hold stays one press. At
+    a low frame rate the frame count alone could not tell a quick
+    let-go-and-press from a held button (and without a frame counter the
+    time rule split a hold at 15 fps into one press per frame). As a backstop
+    for a missed Completed, a firing after RELEASE_GAP with none in between
+    is new: a held button fires every frame.
+]]
+local released = {}          -- action code -> os.clock() of its last Completed
+local lastPress = {}         -- action code -> os.clock() of the last press counted
+local endHooked = {}         -- action code -> true once its Completed is hooked
+local RELEASE_GAP = 0.25     -- s without a firing: the button was let go
+
+local function onRelease(code, ctx)
+    if not UE.IsClient() then return end
+    local pawn = nil
+    pcall(function() pawn = ctx:get() end)
+    if not (UE.valid(pawn) and UE.sameObject(pawn, UE.GetPawn())) then return end
+    released[code] = os.clock()
+end
+
 local function newPress(code)
     local now = os.clock()
     local last = fired[code]
@@ -379,6 +406,18 @@ local function newPress(code)
     local ksl = UE.GetKismetSystemLibrary()
     if UE.valid(ksl) then pcall(function() frame = tonumber(ksl:GetFrameCount()) end) end
     fired[code] = { frame = frame, at = now }
+    if endHooked[code] then
+        -- Let go since the last press counted (even in its own frame: a tap
+        -- inside one frame): a new press, whatever the frames.
+        -- Backstop for a missed Completed: a frame without a firing (a held
+        -- button fires every frame, so a long frame while held stays one).
+        local new = lastPress[code] == nil
+            or (released[code] ~= nil and released[code] >= lastPress[code])
+            or (last ~= nil and frame ~= nil and last.frame ~= nil and frame - last.frame > 1)
+            or (last ~= nil and (frame == nil or last.frame == nil) and now - last.at > RELEASE_GAP)
+        if new then lastPress[code] = now end
+        return new
+    end
     if not last then return true end
     if frame and last.frame then return frame - last.frame > 1 end
     return now - last.at > SAME_PRESS_S
@@ -409,6 +448,24 @@ local function hookEvents()
                 if ok then
                     eventHooked[path] = addr
                     Log.debug("guest actions: %s taken from the game's own input event", a.label)
+                end
+            end
+            -- Its let-go (see "LET GO IN BETWEEN").
+            if a.endEvent then
+                local endPath = EVENT_CLASS .. a.endEvent
+                local ef = StaticFindObject(endPath)
+                local eaddr = nil
+                if UE.valid(ef) then pcall(function() eaddr = ef:GetAddress() end) end
+                if eaddr and eventHooked[endPath] ~= eaddr then
+                    local ok = pcall(function()
+                        RegisterHook(endPath, function(ctx)
+                            Log.guard("a guest's let-go (the game's own event)", onRelease, code, ctx)
+                        end)
+                    end)
+                    if ok then
+                        eventHooked[endPath] = eaddr
+                        endHooked[code] = true
+                    end
                 end
             end
         end
@@ -2276,11 +2333,53 @@ end
 --- What the guest's own game did that the host must hear about: it left the
 --- till (W is the machine's binding, not the pawn's), or the player picked a
 --- skin.
+--[[
+    THE OTHER PLAYERS' LOOK-AT, ON A GUEST. The reverse of tickHost's stop:
+    on a guest the HOST's pawn (and any other guest's) runs its Blueprint
+    tick too - ReceiveTick is Look At Test (Player_Character @23711), with no
+    IsLocallyControlled anywhere. What that pawn looks at gets
+    PlayerIsLookingAt / PlayerIsNOTLookingAt, which call the HUD library's
+    Change the Cursor of Style / Toggle Cursor Visiblity (Calendar_Machine,
+    MachineActor @3300, @9632...). On a guest the HUD stand-in answers those
+    for THIS player's HUD, so the guest's crosshair changed and hid with
+    whatever the host looked at - most of all at the calendar, where the
+    host's camera is up against the screen (user report, 1.9.6). The tick
+    is stopped here as on the host; the body's turning (bodies.lua) is driven
+    from this player's own tick instead.
+]]
+local REMOTE_EVERY = 1.0
+local remoteNext = 0
+local remoteStopped = {}     -- full name -> true
+
+function GuestInput.remoteTicksStopped() return UE.IsClient() end
+
+local function stopRemoteTicks()
+    local now = os.clock()
+    if now < remoteNext then return end
+    remoteNext = now + REMOTE_EVERY
+    local mine = UE.GetPawn()
+    if not UE.alive(mine) then return end
+    for _, p in ipairs(UE.findAll("Player_Character_C") or {}) do
+        if UE.alive(p) and not UE.sameObject(p, mine) then
+            local key = nil
+            pcall(function() key = p:GetFullName() end)
+            if key and not remoteStopped[key] then
+                if pcall(function() p:SetActorTickEnabled(false) end) then
+                    remoteStopped[key] = true
+                    stats.remoteStopped = (stats.remoteStopped or 0) + 1
+                end
+            end
+        end
+    end
+end
+GuestInput._stopRemoteTicks = function() remoteNext = 0 stopRemoteTicks() end   -- tests
+
 function GuestInput.tickGuest()
     if not UE.IsClient() then
         tillWasOn = false
         return
     end
+    Log.guard("other players' look-at (guest)", stopRemoteTicks)
     require("guesterrors").tick()       -- this game's own refusals, not shown twice
     local m = tillMachine()
     local on = m ~= nil and UE.TryGet(m, "Player In Checkout Mode") == true
@@ -2334,12 +2433,16 @@ GuestInput._replay = replay          -- tests
 GuestInput._onPress = onPress
 GuestInput._openSkinPicker, GuestInput._hud = openSkinPicker, Hud   -- tests
 GuestInput._hookEvents = hookEvents
-GuestInput._forgetPresses = function() fired, hookSent = {}, {} end
+GuestInput._forgetPresses = function() fired, hookSent, released, lastPress = {}, {}, {}, {} end
+GuestInput._newPress = function(code) return newPress(code) end          -- tests
+GuestInput._release = function(code) released[code] = os.clock() end     -- tests: the Completed hook's effect
+GuestInput._endHooked = function(code, on) endHooked[code] = on end      -- tests
 GuestInput._tillBurst = function() tillBurstUntil = os.clock() + TILL_BURST end
 
 function GuestInput.reset()
     require("machines").reset()
     tickStopped = {}
+    remoteStopped, remoteNext = {}, 0
     toolSent = {}
     announced = false
     lastLocalPress = -1e9

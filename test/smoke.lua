@@ -107,6 +107,10 @@ print("\n-- booting main.lua (standalone, nothing in the world) --")
 -- bAllowClientSideNavigation set before the store loads (main.lua start()).
 H.navCdo = H.obj("NavigationSystemV1", { __isActor = false, bAllowClientSideNavigation = false })
 H.staticObjects["/Script/NavigationSystem.Default__NavigationSystemV1"] = H.navCdo
+-- The checks below drive one whole tick per H.tick(): the old way
+-- (Config.TickSlices = false). The slices themselves are checked on their own
+-- (sched.lua, "THE TICK IN SLICES").
+require("config").TickSlices = false
 local ok, err = pcall(require, "main")
 check("main.lua loads and starts", ok, err)
 check("a tick loop was installed", #H.ticks == 1, #H.ticks)
@@ -871,6 +875,26 @@ check("one the host has not bought stays shut", guestLocked.Unlocked == false, "
 check("a machine the host bought is made usable on the guest - the game's own call, instantly",
       mach.guestPopcorn.Bought == true and mach.guestPopcorn.__instant == true, "still not bought")
 check("one the host has not bought is left as it is", mach.guestCandy.Bought == false, "made usable")
+-- User report (1.9.6): the sign's colours did not sync. A guest whose sign
+-- already read the host's name (the default "RETRO REWIND" on both) never
+-- got the colour or size: only a different name was applied.
+guestSign.Color, guestSign.Size, guestSign.__redrawn = { R = 0.9, G = 0.9, B = 0.1, A = 1 }, 1.0, nil
+H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = H.obj("KismetSystemLibrary", { __isActor = false,
+    SetTextPropertyByName = function(_, obj, name, text) obj[name:ToString()] = text end })
+UE._resetLookups()
+H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+UE.beginFrame()
+H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, worldWire)
+Chan.pump()
+H.theWorld.NetDriver.ServerConnection = nil
+H.staticObjects["/Script/Engine.Default__KismetSystemLibrary"] = nil
+UE._resetLookups()
+UE.beginFrame()
+check("a sign with the same name still takes the host's colour and size",
+      guestSign.Color and math.abs(guestSign.Color.R - 1) < 1e-3 and math.abs(guestSign.Color.G - 0.2) < 1e-3
+      and math.abs(guestSign.Color.B - 0.6) < 1e-3 and guestSign.Size == 1.5 and guestSign.__redrawn == true,
+      guestSign.Color and ("%s,%s,%s size %s"):format(guestSign.Color.R, guestSign.Color.G, guestSign.Color.B,
+      tostring(guestSign.Size)) or "<nil>")
 H.world.objects["StoreName_C"] = nil
 H.world.objects["StoreExpansion_C"] = nil
 H.world.objects["PopcornMachine_C"], H.world.objects["CottonCandyMachine_C"] = nil, nil
@@ -1047,6 +1071,7 @@ do
         eye   = "face/MI_CHA_Face_Eye-01.MI_CHA_Face_Eye-01",
         hair  = P .. "mesh/hair/NPC_Hair_M_04.NPC_Hair_M_04",
         brown = "hair/MI_CHA_Hair_Brown.MI_CHA_Hair_Brown",
+        specs = P .. "NPC_Dealer/NPC_Glasses_M_01.NPC_Glasses_M_01",
         icon  = "/Game/VideoStore/asset/prop/Popcorn/T_UI_Popcorn-Request_Normal.T_UI_Popcorn-Request_Normal",
     }
     local tone = { R = 0.6, G = 0.41, B = 0.21 }
@@ -1075,6 +1100,13 @@ do
             GetMaterial = function(_, i) if i == 0 then return hairColour end end }),
         -- Rolled without a beard: the host's Blueprint DESTROYS the component.
         ["Facial-Hair"] = H.obj("StaticMeshComponent", { __isActor = false, __dead = true }),
+        -- Sunglasses, where a genre-2 NPC's own loader puts them: the socket
+        -- plus Vec(0,1,2.5).
+        ["Facial-Accesory"] = H.obj("StaticMeshComponent", { __isActor = false,
+            IsVisible = function() return true end,
+            StaticMesh = asset(paths.specs),
+            RelativeLocation = { X = 0, Y = 1, Z = 2.5 },
+            GetMaterial = function() return nil end }),
         Bubble_Anchor = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = 0, Y = 43.8, Z = 62.2 } }),
         Widget3D_QuestRequest = H.obj("WidgetComponent", { __isActor = false,
             IsVisible = function() return true end,
@@ -1102,7 +1134,7 @@ do
     -- The guest's copy: the class defaults, Role SimulatedProxy, nothing built.
     H.world.objects["AI_Employee_Character_C"] = nil
     for _, k in ipairs({ "skin", "mouth", "eye", "brown" }) do H.staticObjects[P .. paths[k]] = asset(P .. paths[k]) end
-    for _, k in ipairs({ "body", "hair", "icon" }) do H.staticObjects[paths[k]] = asset(paths[k]) end
+    for _, k in ipairs({ "body", "hair", "icon", "specs" }) do H.staticObjects[paths[k]] = asset(paths[k]) end
     local got = { creates = 0, params = {}, morph = {} }
     local guestMat = {}
     local function guestMid(slot, parent)
@@ -1134,7 +1166,18 @@ do
             CreateDynamicMaterialInstance = function(_, i, parent) got.hairColour = parent return guestMid("hair" .. i, parent) end }),
         ["Facial-Hair"] = H.obj("StaticMeshComponent", { __isActor = false,
             SetVisibility = function(_, v) got.beardShown = v end }),
-        ["Attach Child to Skeletal"] = function() got.attached = (got.attached or 0) + 1 end,
+        ["Facial-Accesory"] = H.obj("StaticMeshComponent", { __isActor = false,
+            RelativeLocation = { X = 0, Y = 0, Z = 0 },
+            SetStaticMesh = function(_, m) got.specsMesh = m end,
+            SetVisibility = function(_, v) got.specsShown = v end,
+            GetMaterial = function() return nil end,
+            K2_SetRelativeLocation = function(self, v) self.RelativeLocation = v got.specsAt = v end }),
+        -- The NPC's own attach snaps every piece onto the socket (relative 0).
+        ["Attach Child to Skeletal"] = function(self)
+            got.attached = (got.attached or 0) + 1
+            local a = self["Facial-Accesory"]
+            if a then a.RelativeLocation = { X = 0, Y = 0, Z = 0 } got.specsAt = a.RelativeLocation end
+        end,
         Bubble_Anchor = H.obj("SceneComponent", { __isActor = false, RelativeLocation = { X = 0, Y = 43.8, Z = 62.8 },
             K2_SetRelativeLocation = function(self, v) self.RelativeLocation = v got.anchorZ = v.Z end,
             K2_SetWorldRotation = function(_, r) got.turn = r end }),
@@ -1164,6 +1207,14 @@ do
           ("mesh %s shown %s colour %s attached %s"):format(tostring(got.hairMesh), tostring(got.hairShown),
               tostring(got.hairColour), tostring(got.attached)))
     check("a beard the host's NPC was rolled without is hidden", got.beardShown == false, tostring(got.beardShown))
+    check("the host sends where its sunglasses sit on the head",
+          lookWire2 ~= nil and lookWire2:find("al=0.00,1.00,2.50", 1, true) ~= nil, lookWire2 or "<no npca message>")
+    local at = got.specsAt or {}
+    check("a guest's NPC wears its sunglasses where the host's does, not snapped into the face by the attach",
+          got.specsMesh == H.staticObjects[paths.specs] and got.specsShown == true
+          and math.abs((at.Y or 0) - 1) < 0.01 and math.abs((at.Z or 0) - 2.5) < 0.01,
+          ("mesh %s shown %s at %s,%s,%s"):format(tostring(got.specsMesh), tostring(got.specsShown),
+              tostring(at.X), tostring(at.Y), tostring(at.Z)))
     check("its mouth and face show the host's emotion",
           math.abs((got.params["5:Frame"] or -1) - 0.96) < 0.001 and math.abs((got.morph.Surprised or 9) + 0.2) < 0.001
           and math.abs((got.morph.Angry or 9) - 0.3) < 0.001,
@@ -11070,6 +11121,689 @@ local had = H.hooks[bpPath]
 local okBp = pcall(Bridge._guardedHook, bpPath, function() end)
 check("a hook on a Blueprint function still goes through", okBp and H.hooks[bpPath] ~= nil, tostring(okBp))
 H.hooks[bpPath] = had
+end
+
+do
+print("\n-- guest HUD: the tool keys (E/V/B) follow the guest's own mapping --")
+-- SEEN (1.9.6, 3 Dec 2026): a guest whose HUD was built while their own game
+-- sat at the till (Checkout mapping) showed "None" on E, V and B all session:
+-- the game's Refresh Mapping UI reaches the HUD only through GetGameMode.
+local HudK = require("hud")
+local keepPc, keepFind, keepClient = UE.GetPlayerController, HudK.find, UE.IsClient
+local walk = { ["Walking Mapping Context is Enable"] = false, ["Machine Mapping Context is Enable"] = true,
+               ["Design Mode Mapping Context is Enable"] = false }
+local kpc = H.obj("Core_Player_Controller_C", walk)
+local mapped = false          -- does the guest's subsystem have Player_Input-Mapping_Walk?
+local label = nil
+local function updateKeys() label = mapped and "V" or "None" end   -- Update Input Key @3736
+local khud = H.obj("UI_Player_Interface_C", { __isActor = false, ["Refresh UI"] = function() updateKeys() end })
+UE.GetPlayerController = function() return kpc end
+HudK.find = function() return khud end
+updateKeys()                  -- built at the till: Construct reads the Checkout mapping
+HudK._keysTick(100)
+HudK._keysTick(100.6)
+check("a guest HUD built at the till shows None, as the game would there", label == "None", label)
+walk["Walking Mapping Context is Enable"], walk["Machine Mapping Context is Enable"] = true, false
+mapped = true                 -- the guest's own game left the till: Walk is back
+HudK._keysTick(101)
+check("...not re-read before the new mapping applies (a tick later)", label == "None", label)
+HudK._keysTick(101.6)
+check("...and the tool keys read V again once the guest has left the till", label == "V", label)
+local n = HudK._keys().refreshed
+HudK._keysTick(105)
+check("...with no refresh while the mapping stays the same", HudK._keys().refreshed == n, HudK._keys().refreshed)
+UE.GetPlayerController, HudK.find, UE.IsClient = keepPc, keepFind, keepClient
+end
+
+do
+print("\n-- share log: a guest's log lines to the host, opt-in, scrubbed, rate-limited --")
+local S = require("sharelog")
+local Log = require("log")
+local Chr = require("character")
+local Chan5 = require("rpcchan")
+local keep = { client = UE.IsClient, server = UE.IsServer, send = Chr.sendName, ready = Chan5.isReady,
+               pcs = UE.GetAllPlayerControllers, name = UE.PlayerNameOf, dir = S._dir }
+local sent = {}
+UE.IsClient, UE.IsServer = function() return true end, function() return false end
+Chan5.isReady = function() return true end
+Chr.sendName = function(prefix, s) sent[#sent + 1] = { p = prefix, s = s } return true end
+S.reset()
+S.set(false)
+check("a scrubbed line has no Windows path, user name or SteamID",
+      not S.scrub([[load failed: C:\Users\Bob\AppData\Local\x.sav for 76561198000000001]]):find("Bob", 1, true)
+      and not S.scrub([[C:\Users\Bob\x]]):find("C:", 1, true)
+      and S.scrub("id 76561198000000001 left"):find("<steamid>", 1, true) ~= nil,
+      S.scrub([[load failed: C:\Users\Bob\AppData\Local\x.sav for 76561198000000001]]))
+do  -- with real backslashes (Check-Mod turns this file's own into slashes)
+    local b = string.char(92)
+    local s = S.scrub("open " .. "C:" .. b .. "Users" .. b .. "Bob" .. b .. "x.sav, then " .. b .. b .. "pc" .. b .. "share")
+    check("...also with backslashes, and a UNC path", not s:find("Bob", 1, true) and not s:find(b, 1, true), s)
+end
+Log.warn("nobody asked for this one")
+check("off by default: nothing is queued or sent", #S._queue() == 0 and #sent == 0, #S._queue())
+S.set(true, "test")
+Log.warn([[save failed at D:\Games\Steam\x.sav]])
+Log.info("an info line")
+S._batch(500)                     -- the session header first
+S._batch(501)
+check("on: a header, then the WARN line (not the INFO one) go to the host on the name route",
+      #sent == 2 and sent[1].p == "RTLG:" and sent[1].s:match("^H%d+:") ~= nil and sent[2].s:match("^L%d+:") ~= nil,
+      #sent)
+local body = S._unhex(sent[2].s:match("^L%d+:(%x*)$") or "")
+check("...the line is scrubbed before it leaves", body:find("save failed at <path>", 1, true) ~= nil
+      and not body:find("an info line", 1, true) and not body:find("D:", 1, true), body)
+-- The host writes it beside its own log, under the guest's name.
+local dir = (os.getenv("TEMP") or "."):gsub("\\", "/") .. "/"
+S._dir = dir
+UE.IsClient, UE.IsServer = function() return false end, function() return true end
+local gpc = H.obj("PlayerController", { __isActor = false })
+gpc.GetFullName = function() return "PlayerController /Game/x.Guest_PC" end
+UE.GetAllPlayerControllers = function() return { gpc } end
+UE.PlayerNameOf = function() return "Walmeezie" end
+local path = dir .. "RewindTogether.guest-Walmeezie.log"
+os.remove(path)
+S._onName("PlayerController /Game/x.Guest_PC", sent[1].s)
+S._onName("PlayerController /Game/x.Guest_PC", sent[2].s)
+local fh = io.open(path, "r")
+local text = fh and fh:read("*a") or ""
+if fh then fh:close() end
+os.remove(path)
+check("the host writes RewindTogether.guest-<name>.log with a session header and the guest's lines",
+      text:find("Walmeezie's log", 1, true) ~= nil and text:find("mod ", 1, true) ~= nil
+      and text:find("save failed at <path>", 1, true) ~= nil, text)
+-- A flood: at most LINES_PER_S lines a batch, the rest wait, the overflow is counted.
+UE.IsClient, UE.IsServer = function() return true end, function() return false end
+sent = {}
+for i = 1, 450 do Log.warn("flood line %d", i) end
+S._batch(600)
+local first = S._unhex(sent[1] and sent[1].s:match("^L%d+:(%x*)$") or "")
+local _, n1 = first:gsub("\n", "")
+check("a flood is rate-limited: one name of at most 20 lines, the overflow counted in it",
+      #sent == 1 and n1 + 1 <= 20 and first:find("not sent: over the share limit", 1, true) ~= nil
+      and #sent[1].s + 5 <= 1000, ("%d name(s), %d line(s)"):format(#sent, n1 + 1))
+-- Timed over many batches: os.clock ticks in whole milliseconds here.
+local t0 = os.clock()
+local bs = string.char(92)    -- Check-Mod turns every backslash in this file into a slash
+for i = 1, 40 do Log.warn("timed line %d with C:%sUsers%sx%spath", i, bs, bs, bs) S._batch(601 + i) end
+local ms = (os.clock() - t0) * 1000 / 40
+check("...and a batch (with its scrubbing) costs well under a millisecond", ms < 0.5, ("%.3f ms"):format(ms))
+-- The host's request: one line on the guest's screen, the key accepts.
+S.set(false)
+S._onAsk({ h = "0" })
+check("the host asks: the guest shares only after pressing the key", S.isOn() == false and S.accept() == true
+      and S.isOn() == true, tostring(S.isOn()))
+check("...and the key does nothing when nobody asked", S.accept() == false)
+S.set(false)
+S.reset()
+UE.IsClient, UE.IsServer, Chr.sendName, Chan5.isReady = keep.client, keep.server, keep.send, keep.ready
+UE.GetAllPlayerControllers, UE.PlayerNameOf, S._dir = keep.pcs, keep.name, keep.dir
+end
+
+do
+print("\n-- a guest: the host's pawn's look-at cannot drive this player's crosshair --")
+-- User report (1.9.6): the guest's crosshair changed or hid while the host
+-- was at the calendar. The host's pawn ticks on the guest (Look At Test), and
+-- what it looks at calls the HUD library, which the stand-in answers for the
+-- guest's HUD. Its tick is stopped on the guest, as guests' are on the host.
+local GI9 = require("guestinput")
+local keep = { client = UE.IsClient, server = UE.IsServer, pawn = UE.GetPawn, findAll = UE.findAll }
+local function pawnStub(name)
+    local p = H.obj("Player_Character_C", { __tick = true,
+        SetActorTickEnabled = function(self, on) self.__tick = on self.__calls = (self.__calls or 0) + 1 end })
+    p.GetFullName = function() return "Player_Character_C /Game/Map." .. name end
+    return p
+end
+local minePawn, hostPawn = pawnStub("Mine"), pawnStub("Host")
+UE.IsClient, UE.IsServer = function() return true end, function() return false end
+UE.GetPawn = function() return minePawn end
+UE.findAll = function(cls) if cls == "Player_Character_C" then return { minePawn, hostPawn } end return keep.findAll(cls) end
+GI9.reset()
+GI9._stopRemoteTicks()
+check("the host's pawn stops ticking on the guest; the guest's own keeps ticking",
+      hostPawn.__tick == false and minePawn.__tick == true and minePawn.__calls == nil,
+      ("host %s, mine %s"):format(tostring(hostPawn.__tick), tostring(minePawn.__tick)))
+GI9._stopRemoteTicks()
+check("...once per pawn, not every second", hostPawn.__calls == 1, hostPawn.__calls)
+check("...and the bodies' turning is then driven from the guest's own tick", GI9.remoteTicksStopped() == true)
+UE.IsClient, UE.IsServer, UE.GetPawn, UE.findAll = keep.client, keep.server, keep.pawn, keep.findAll
+GI9.reset()
+end
+
+do
+print("\n-- fast clicks: every press reaches the host, in order, direct and over a bad line --")
+-- User report (1.9.6): "if he clicks money too fast it wont register".
+-- Ten clicks 80 ms apart on one stack (one aim), as at the till's drawer.
+local Chan6 = require("rpcchan")
+Chan6.installUpstreamReceiver()
+local wireHook = H.hooks["/Script/Engine.PlayerController:ServerSetSpectatorLocation"]   -- this instance's
+local clockWas = os.clock
+local pcWas, pcsWas = UE.GetPlayerController, UE.GetAllPlayerControllers
+UE.GetPlayerController = function() return hostPC end   -- its ServerSetSpectatorLocation is the wire (above)
+UE.GetAllPlayerControllers = function() return { hostPC, rpcGuestPC } end   -- pump finds the guest by name
+local function run(n, gap, aimed, lossP, base, jitter, seed)
+    local t = 1000.0
+    os.clock = function() return t end
+    Chan6._forgetActions()
+    local got = {}
+    Chan6.onAction(function(_, code, loc) if code == 1 then got[#got + 1] = loc.X end end)
+    local rnd = seed
+    local function rand() rnd = (rnd * 1103515245 + 12345) % 2147483648 return rnd / 2147483648 end
+    local wire, sendsSeen, lost = {}, 0, 0
+    upSends = {}
+    local pressAt = {}
+    for i = 1, n do pressAt[i] = t + (i - 1) * gap end
+    local nextPress, endT = 1, t + n * gap + 2.0
+    while t < endT do
+        if nextPress <= n and t >= pressAt[nextPress] then
+            Chan6.sendAction(1, { X = aimed and nextPress or 7, Y = 0, Z = 0 }, { Pitch = -40, Yaw = 90, Roll = 0 })
+            nextPress = nextPress + 1
+        end
+        Chan6.pump()                                   -- the guest's copies that are due (and the host's queue)
+        while sendsSeen < #upSends do
+            sendsSeen = sendsSeen + 1
+            if rand() < lossP then lost = lost + 1 else
+                wire[#wire + 1] = { at = t + base + rand() * jitter, s = upSends[sendsSeen] }
+            end
+        end
+        local keep = {}
+        table.sort(wire, function(a, b2) return a.at < b2.at end)
+        for _, w in ipairs(wire) do
+            if w.at <= t then wireHook(rpcGuestPC, w.s.loc, w.s.rot) else keep[#keep + 1] = w end
+        end
+        wire = keep
+        Chan6.pump()
+        t = t + 0.008                                   -- a 125 fps frame
+    end
+    os.clock = clockWas
+    return got, lost
+end
+local function inOrder(got, n)
+    if #got ~= n then return false end
+    for i = 1, n do if got[i] ~= i then return false end end
+    return true
+end
+local got = run(10, 0.08, true, 0, 0.0, 0.0, 1)
+check("direct: 10 clicks 80 ms apart all reach the host, in order", inOrder(got, 10), table.concat(got, ","))
+got = run(10, 0.08, false, 0, 0.0, 0.0, 1)
+check("direct: 10 clicks on ONE stack (the same aim) are 10 presses, not copies", #got == 10, #got)
+local worst = nil
+for seed = 1, 40 do
+    local g, lost = run(10, 0.08, true, 0.03, 0.08 + (seed % 3) * 0.06, 0.03 + (seed % 2) * 0.03, seed)
+    if not inOrder(g, 10) then worst = worst or ("seed %d (lost %d copies): %s"):format(seed, lost, table.concat(g, ",")) end
+end
+check("netsim (80-200 ms, 30-60 ms jitter, 3% loss, 40 runs): all 10 clicks, in order", worst == nil, worst)
+got = run(40, 0.08, false, 0, 0.0, 0.0, 1)
+check("direct: 40 fast clicks on one stack (more than the 32 press numbers in 3 s) are all presses", #got == 40, #got)
+local short = nil
+for seed = 1, 10 do
+    local g = run(40, 0.08, false, 0.03, 0.08 + (seed % 3) * 0.06, 0.03 + (seed % 2) * 0.03, seed)
+    if #g ~= 40 then short = short or ("seed %d: %d of 40"):format(seed, #g) end
+end
+check("netsim: 40 fast clicks on one stack, all 40 (10 runs)", short == nil, short)
+Chan6._forgetActions()
+upSends = {}
+UE.GetPlayerController, UE.GetAllPlayerControllers = pcWas, pcsWas
+end
+
+do
+    -- LOW-FPS CLICKS (guestinput "LET GO IN BETWEEN"): with the button's own
+    -- Completed event hooked, a let-go between firings makes the next firing a
+    -- new press at any frame rate, and a held button stays one press.
+    local GI = require("guestinput")
+    local KSL_PATH = "/Script/Engine.Default__KismetSystemLibrary"
+    local savedKsl = H.staticObjects[KSL_PATH]
+    local ksl = H.obj("KismetSystemLibrary", { __isActor = false })
+    local frameNo = 0
+    local clockWas = os.clock
+    local t = 0
+    os.clock = function() return t end
+    local function useFrames(on)
+        ksl.GetFrameCount = on and function() return frameNo end or nil
+        H.staticObjects[KSL_PATH] = ksl
+        UE._resetLookups()
+    end
+    -- clicks: list of {held frames, frames let go}; returns presses counted.
+    local function run(fps, clicks, withEnd, frames)
+        useFrames(frames)
+        GI._forgetPresses()
+        GI._endHooked(1, withEnd)
+        local dt, n, f = 1 / fps, 0, 1000
+        local function step() f = f + 1; frameNo = f; t = 100 + (f - 1000) * dt; UE.beginFrame() end
+        for _, c in ipairs(clicks) do
+            for _ = 1, c[1] do
+                step()
+                for k = 1, 3 do t = t + (k - 1) * 0.0005; if GI._newPress(1) then n = n + 1 end end
+            end
+            for i = 1, c[2] do step(); if i == 1 and withEnd then GI._release(1) end end
+        end
+        return n
+    end
+    local function rep(k, held, gap) local r = {} for i = 1, k do r[i] = { held, gap } end return r end
+    for _, fps in ipairs({ 20, 30 }) do
+        -- Quickest clicks a low frame rate shows: one frame down, the let-go
+        -- frame, down again the next frame.
+        check(("%d fps: 10 quick clicks with a let-go between each are 10 presses"):format(fps),
+              run(fps, rep(10, 1, 1), true, true) == 10, tostring(run(fps, rep(10, 1, 1), true, true)))
+        check(("%d fps: and 10 presses when the frame count cannot be read"):format(fps),
+              run(fps, rep(10, 1, 1), true, false) == 10, tostring(run(fps, rep(10, 1, 1), true, false)))
+        check(("%d fps: a button held 1 s (firing every frame) is one press"):format(fps),
+              run(fps, { { fps, 1 } }, true, true) == 1, tostring(run(fps, { { fps, 1 } }, true, true)))
+        check(("%d fps: and one press without a frame count"):format(fps),
+              run(fps, { { fps, 1 } }, true, false) == 1, tostring(run(fps, { { fps, 1 } }, true, false)))
+        check(("%d fps: clicks held 3 frames each, let go 1, all counted"):format(fps),
+              run(fps, rep(7, 3, 1), true, true) == 7, tostring(run(fps, rep(7, 3, 1), true, true)))
+    end
+    -- The old time rule (no Completed hooked, no frame count) split a hold at
+    -- 15 fps into one press per frame: 67 ms frames are over its 60 ms.
+    check("without the let-go event or frames, a 15 fps hold was split (why the event is counted)",
+          run(15, { { 15, 1 } }, false, false) > 1, tostring(run(15, { { 15, 1 } }, false, false)))
+    check("with it, a 15 fps hold is one press, frames or not",
+          run(15, { { 15, 1 } }, true, false) == 1 and run(15, { { 15, 1 } }, true, true) == 1)
+    check("and 15 fps quick clicks are all counted",
+          run(15, rep(10, 1, 1), true, false) == 10 and run(15, rep(10, 1, 1), true, true) == 10)
+    -- A missed Completed: a frame with no firing still makes a new press.
+    useFrames(true)
+    GI._forgetPresses(); GI._endHooked(1, true)
+    frameNo, t = 2000, 200; UE.beginFrame()
+    local a = GI._newPress(1)
+    frameNo, t = 2002, 200.1; UE.beginFrame()
+    local b = GI._newPress(1)
+    check("a missed let-go: firing again after a frame without one is a new press", a and b, tostring(a) .. "/" .. tostring(b))
+    -- A long frame while held (no let-go, consecutive frames) stays one press.
+    frameNo, t = 2003, 200.9; UE.beginFrame()
+    check("a 0.8 s frame while the button is held is not a second press", not GI._newPress(1))
+    -- A let-go in the same frame as the press does not count twice.
+    GI._forgetPresses()
+    frameNo, t = 3000, 300; UE.beginFrame()
+    GI._newPress(1); GI._release(1)
+    frameNo, t = 3001, 300.033; UE.beginFrame()
+    check("a let-go in the press's own frame (a tap inside one frame) makes the next frame's firing new", GI._newPress(1))
+    frameNo, t = 3002, 300.066; UE.beginFrame()
+    check("and the frame after that, still held with no let-go, is the same press", not GI._newPress(1))
+    GI._endHooked(1, false)
+    GI._forgetPresses()
+    os.clock = clockWas
+    H.staticObjects[KSL_PATH] = savedKsl
+    UE._resetLookups()
+    UE.beginFrame()
+end
+
+do
+    -- EYES AT THE BODY'S HEIGHT (bodies.lua): a player's own camera follows
+    -- the height they chose, on foot only, clamped.
+    local B = require("bodies")
+    local look = { m = "/Game/x/SK.SK", s1 = "p|/Game/t/T.T|1,1,1", cs = "1.100" }
+    check("a 110 % character's eyes are 15 cm higher, an 85 % one's 22.5 cm lower",
+          math.abs(B._eyeLift("1.100") - 15) < 0.01 and math.abs(B._eyeLift("0.850") + 22.5) < 0.01)
+    check("a height from elsewhere is clamped (no camera into the door frames)",
+          B._eyeLift("1.400") == 25 and B._eyeLift("0.600") == -40 and B._eyeLift("9") == 0 and B._eyeLift(nil) == 0)
+    local set = {}
+    local cam = H.obj("CameraComponent", { __isActor = false, RelativeLocation = { X = 0, Y = 0, Z = 60 },
+        K2_SetRelativeLocation = function(self, v) self.RelativeLocation = v set[#set + 1] = v.Z end })
+    local move = H.obj("CharacterMovementComponent", { __isActor = false, MovementMode = 1 })
+    local pawn = H.obj("Player_Character_C", { Camera = cam, CharacterMovement = move,
+        PlayerState = H.obj("PlayerState", { PlayerId = 4242 }) })
+    B._ownEyes(pawn)
+    check("without a look the camera stays at the class's 60", #set == 0, tostring(#set))
+    B.chooseLook(4242, look, "test")
+    B._ownEyes(pawn)
+    check("a tall player's own camera rises with their body, on foot", math.abs(cam.RelativeLocation.Z - 75) < 0.01,
+          tostring(cam.RelativeLocation.Z))
+    B._ownEyes(pawn)
+    check("and is written once, not every tick", #set == 1, tostring(#set))
+    move.MovementMode = 0                       -- at a machine: the game glides the pawn
+    B._ownEyes(pawn)
+    check("at a machine the camera is back at 60, so the machine's view lands where the game puts it",
+          math.abs(cam.RelativeLocation.Z - 60) < 0.01, tostring(cam.RelativeLocation.Z))
+    move.MovementMode = 3                       -- falling counts as on foot
+    look.cs = "0.850"
+    B._ownEyes(pawn)
+    check("a new, shorter look lowers it from the floor up", math.abs(cam.RelativeLocation.Z - 37.5) < 0.01,
+          tostring(cam.RelativeLocation.Z))
+    -- Eased every frame from the pawns' own tick: no pop at a machine, the
+    -- same curve at any frame rate.
+    local clockWas = os.clock
+    local function glide(cs, fps, secs)
+        look.cs = cs
+        move.MovementMode = 1
+        B._ownEyes(pawn)                         -- on foot, straight there
+        local t0 = 500.0
+        os.clock = function() return t0 end
+        B._eyeFrame(pawn, t0 - 0.01)             -- a frame hook is running
+        move.MovementMode = 0                    -- the machine's glide starts
+        B._ownEyes(pawn, t0)
+        local at, z, biggest, last = {}, cam.RelativeLocation.Z, 0, cam.RelativeLocation.Z
+        local n = math.floor(secs * fps + 0.5)
+        for k = 1, n do
+            local t = t0 + k / fps
+            B._eyeFrame(pawn, t)
+            z = cam.RelativeLocation.Z
+            biggest = math.max(biggest, math.abs(z - last))
+            last = z
+            at[k / fps] = z
+        end
+        os.clock = clockWas
+        return at, biggest, z
+    end
+    local at60, big60, end60 = glide("1.100", 60, 0.6)
+    local at20, big20 = glide("1.100", 20, 0.6)
+    local worst = 0
+    for t, z in pairs(at20) do
+        local k = math.floor(t * 60 + 0.5)
+        local z60 = at60[k / 60]
+        if z60 then worst = math.max(worst, math.abs(z - z60)) end
+    end
+    check("entering a machine, 60 fps and 20 fps ease the camera down on the same curve",
+          worst < 0.25 and math.abs(at60[6 / 60] - (60 + 15 * math.exp(-0.1 / 0.12))) < 0.3, ("worst %.3f cm"):format(worst))
+    check("and it lands exactly on the machine's 60", end60 == 60, tostring(end60))
+    local _, bigShort = glide("0.850", 60, 0.6)
+    check("no step bigger than 3 cm at 60 fps (the creator's tallest and shortest)",
+          big60 < 3 and bigShort < 3, ("%.2f / %.2f cm"):format(big60, bigShort))
+    check("at 20 fps the steps are bigger but it is the same glide", big20 > big60, ("%.2f"):format(big20))
+    -- No frame hook (none seen for a while): the 10 Hz tick eases it itself.
+    look.cs = "1.100"
+    move.MovementMode = 1
+    B._ownEyes(pawn)
+    os.clock = function() return 900.0 end
+    move.MovementMode = 0
+    B._ownEyes(pawn, 900.0)
+    os.clock = function() return 900.1 end
+    B._ownEyes(pawn, 900.1)
+    local z1 = cam.RelativeLocation.Z
+    os.clock = clockWas
+    check("without a frame hook the 10 Hz tick eases it on the same curve",
+          math.abs(z1 - (60 + 15 * math.exp(-0.1 / 0.12))) < 0.3, tostring(z1))
+    move.MovementMode = 1
+    B._ownEyes(pawn)                             -- 75 again
+    local getPawnWas = UE.GetPawn
+    UE.GetPawn = function() return pawn end
+    B.reset()                                    -- the session ends
+    UE.GetPawn = getPawnWas
+    check("when the session ends the camera is back at 60 for single player", math.abs(cam.RelativeLocation.Z - 60) < 0.01,
+          tostring(cam.RelativeLocation.Z))
+end
+
+do
+    -- HOST MOUSE JITTER (reported): a guest's window must leave the host's
+    -- controller alone when it changed nothing - no cursor, input-mode, view
+    -- target or pause write - and the guard's own cost is measured.
+    local HG = require("hostguard")
+    HG.reset()
+    local WBL = "/Script/UMG.Default__WidgetBlueprintLibrary"
+    local GS = "/Script/Engine.Default__GameplayStatics"
+    local UW = "/Script/UMG.UserWidget"
+    local keep = { [WBL] = H.staticObjects[WBL], [GS] = H.staticObjects[GS], [UW] = H.staticObjects[UW] }
+    local saved = { server = UE.IsServer, pc = UE.GetPlayerController, pawn = UE.GetPawn, world = UE.GetWorld }
+    local touched = {}
+    local pawn = H.obj("Player_Character_C", { ["Current Tool in hand"] = 0, GetAddress = function() return 0x9100 end })
+    local pcFields = { bShowMouseCursor = false, ["In UI only"] = false }
+    local hostPC = H.obj("Core_Player_Controller_C", { Pawn = pawn, GetAddress = function() return 0x9000 end,
+        GetViewTarget = function() return pawn end,
+        SetViewTargetWithBlend = function() touched[#touched + 1] = "view" end })
+    for k, v in pairs(pcFields) do hostPC[k] = v end
+    H.staticObjects[UW] = H.obj("Class", { __isActor = false })
+    H.staticObjects[WBL] = H.obj("WidgetBlueprintLibrary", { __isActor = false,
+        GetAllWidgetsOfClass = function() end })
+    H.staticObjects[GS] = H.obj("GameplayStatics", { __isActor = false,
+        IsGamePaused = function() return false end,
+        SetGamePaused = function() touched[#touched + 1] = "pause" return true end })
+    UE.IsServer = function() return true end
+    UE.GetPlayerController = function() return hostPC end
+    UE.GetPawn = function() return pawn end
+    UE.GetWorld = function() return H.obj("World", { __isActor = false }) end
+    UE._resetLookups()
+    UE.beginFrame()
+    local before = {}
+    for k, v in pairs(HG._stats()) do before[k] = v end
+    local ran = false
+    for _ = 1, 30 do HG.wrap(hostPC, function() ran = true end) end   -- a second of a machine drag
+    local st = HG._stats()
+    check("30 guest windows that change nothing touch nothing of the host's controller",
+          ran and #touched == 0 and st.cursor == before.cursor and st.uiOnly == before.uiOnly
+          and st.view == before.view and st.pause == before.pause
+          and hostPC.bShowMouseCursor == false and hostPC["In UI only"] == false,
+          table.concat(touched, ","))
+    check("and the guard's own cost is counted for rt.diag",
+          st.windows == before.windows + 30 and st.costMaxMs >= 0 and HG.report():find("the guard's own cost", 1, true) ~= nil,
+          HG.report())
+    -- A window that did change the cursor gets only that put back.
+    HG.wrap(hostPC, function() hostPC.bShowMouseCursor = true end)
+    check("a window that showed the cursor has only the cursor put back",
+          hostPC.bShowMouseCursor == false and #touched == 0 and HG._stats().cursor == before.cursor + 1,
+          table.concat(touched, ","))
+    UE.IsServer, UE.GetPlayerController, UE.GetPawn, UE.GetWorld = saved.server, saved.pc, saved.pawn, saved.world
+    for k, v in pairs(keep) do H.staticObjects[k] = v end
+    UE._resetLookups()
+    UE.beginFrame()
+    HG.reset()
+end
+
+do
+    -- The own camera's height (bodies.lua) on a steady frame: no write.
+    local B = require("bodies")
+    local writes = 0
+    local cam = H.obj("CameraComponent", { __isActor = false, RelativeLocation = { X = 0, Y = 0, Z = 60 },
+        K2_SetRelativeLocation = function(self, v) self.RelativeLocation = v writes = writes + 1 end })
+    local pawn = H.obj("Player_Character_C", { Camera = cam,
+        CharacterMovement = H.obj("CharacterMovementComponent", { __isActor = false, MovementMode = 1 }),
+        PlayerState = H.obj("PlayerState", { PlayerId = 4343 }) })
+    B.chooseLook(4343, { m = "/Game/x/SK.SK", s1 = "p|/Game/t/T.T|1,1,1", cs = "1.100" }, "test")
+    B._ownEyes(pawn)                                   -- at 75
+    writes = 0
+    local clockWas = os.clock
+    for k = 1, 120 do
+        os.clock = function() return 700 + k / 60 end
+        B._ownEyes(pawn, 700 + k / 60)
+        B._eyeFrame(pawn, 700 + k / 60)
+    end
+    os.clock = clockWas
+    check("the host's own camera at its height is not written on steady frames (2 s at 60 fps: 0 writes)",
+          writes == 0, tostring(writes))
+    B.reset()
+end
+
+do
+    -- THE TICK IN SLICES (sched.lua): a bench on the host's measured profile
+    -- (rt.prof, 1.9.6, one guest: 45.4 ms of the mod a second, passes to
+    -- 27 ms). Each phase costs its measured average on a simulated clock, with
+    -- its measured spikes (>= 4 ms / >= 8 ms counts, per 730 runs) at fixed
+    -- runs. Before: everything in one frame every 100 ms. After: the slices,
+    -- at 60 and 144 fps.
+    local Sched = require("sched")
+    local PROFILE = {   -- name, us average, { spike ms, every n runs }
+        { "tick (menus, joining, session)", 180 }, { "Chan.pump", 60 }, { "Spawn.tick", 90 },
+        { "Bodies.tick", 1607, { 9.7, 365 } }, { "RemoteFx.tick", 30 }, { "StoreEdits.tick", 30 },
+        { "Character.tick", 103 }, { "LocalGM.tick", 10 }, { "World.guestTick", 10 }, { "SkinSync.tickGuest", 10 },
+        { "NpcSync.tickGuest", 10 }, { "GuestInput.tickGuest", 10 }, { "Computer.tickGuest", 10 },
+        { "UIM.tickGuest", 10 }, { "StaffBook.tickGuest", 10 }, { "Calendar.tickGuest", 10 },
+        { "Repairs.tickGuest", 10 }, { "TalkSync.tickGuest", 10 }, { "Hud.tick", 10 }, { "CarrySync.tickGuest", 10 },
+        { "TillMoney.tickGuest", 10 }, { "PropSmooth.tickGuest", 10 }, { "HostGuard.tickGuest", 10 },
+        { "Tutorials.tickGuest", 10 }, { "ShareLog.tick", 10 },
+        { "World.tickHost", 477, { 13.6, 182 } }, { "SkinSync.tickHost", 87, { 17.9, 243 } },
+        { "NpcSync.tickHost", 229, { 8.3, 730 } }, { "Thrown.tick", 20 }, { "GuestInput.tickHost", 277 },
+        { "Replication.restoreTrust", 10 }, { "DayEnd.tickHost", 10 }, { "TalkSync.tickHost", 20 },
+        { "Sync.tickHost", 152 }, { "Mirror.tickHost", 153 }, { "Conc.tickHost", 40 }, { "UIM.tickHost", 70 },
+        { "StaffBook.tickHost", 73 }, { "Calendar.tickHost", 76 }, { "Repairs.tickHost", 100 },
+        { "HostGuard.tickHost", 30 }, { "Tutorials.tickHost", 98 }, { "Achievements.tick", 20 },
+        { "SaveCarry.tick", 20 },
+        { "Replication.sweep", 357, { 10.8, 146 }, 0.5 }, { "Players.refreshRoster", 200, nil, 2.0 },
+        { "Players.updateNametags", 50, nil, 0.25 }, { "Overlay.tick", 10 },
+    }
+    local function bench(fps, whole, secs)
+        local t = 0.0
+        local S = Sched.new({ budget = 0.001, clock = function() return t end,
+                              whole = whole and 0.1 or nil })
+        local inFrame, biggest = 0, 0
+        for _, ph in ipairs(PROFILE) do
+            local runs = 0
+            S:add(ph[1], ph[4] or 0.1, function()
+                runs = runs + 1
+                local cost = ph[2] / 1e6
+                if ph[3] and runs % ph[3][2] == 0 then cost = ph[3][1] / 1000 end
+                t = t + cost
+                inFrame = inFrame + 1
+                if cost > biggest then biggest = cost end
+            end)
+        end
+        local frameDt = whole and 0.1 or 1 / fps
+        -- piled: what a frame cost on top of its biggest phase - the part the
+        -- scheduler decides (a phase's own spike it cannot see coming).
+        local res = { max = 0, maxPiled = 0, over2 = 0, over2piled = 0, over8 = 0, total = 0, frames = 0 }
+        local wall = 0.0
+        while wall < secs do
+            t = wall
+            inFrame, biggest = 0, 0
+            local t0 = t
+            S:frame(wall)
+            local spent = t - t0
+            res.total = res.total + spent
+            res.frames = res.frames + 1
+            if spent > res.max then res.max = spent end
+            local piled = spent - biggest
+            if piled > res.maxPiled then res.maxPiled = piled end
+            if spent > 0.002 then
+                res.over2 = res.over2 + 1
+                if biggest <= 0.001 then res.over2piled = res.over2piled + 1 end
+            end
+            if spent >= 0.008 then res.over8 = res.over8 + 1 end
+            wall = wall + frameDt
+        end
+        res.perSec = res.total / secs * 1000
+        res.runs = S.stats.ran
+        return res
+    end
+    local before = bench(60, true, 60)
+    local a60 = bench(60, false, 60)
+    local a144 = bench(144, false, 60)
+    local a30 = bench(30, false, 60)
+    local function line(tag, r)
+        return ("%s: %.1f ms of the mod a second; the longest frame %.2f ms, the longest with 2+ phases %.2f ms; frames over 2 ms %d (%d with 2+ phases), of 8 ms or more %d; %d phase runs")
+            :format(tag, r.perSec, r.max * 1000, r.maxPiled * 1000, r.over2, r.over2piled, r.over8, r.runs)
+            :gsub("the longest with 2%+ phases", "the most on top of its biggest phase")
+            :gsub("with 2%+ phases%)", "made of small phases)")
+    end
+    print("  bench " .. line("before (whole tick, 10 Hz)", before))
+    print("  bench " .. line("after, 60 fps ", a60))
+    print("  bench " .. line("after, 144 fps", a144))
+    print("  bench " .. line("after, 30 fps ", a30))
+    check("sliced, the scheduler puts at most ~1 ms on top of a frame's biggest phase (60 and 144 fps; the whole tick: 4 ms and more)",
+          a60.maxPiled <= 0.0012 and a144.maxPiled <= 0.0012 and before.maxPiled > 0.003,
+          ("%.2f / %.2f ms, before %.2f"):format(a60.maxPiled * 1000, a144.maxPiled * 1000, before.maxPiled * 1000))
+    check("the same work: the same phase runs and the same mod time a second as the whole tick (within 3 %)",
+          math.abs(a60.runs - before.runs) <= before.runs * 0.03 and math.abs(a60.perSec - before.perSec) <= before.perSec * 0.03,
+          ("runs %d / %d, %.1f / %.1f ms/s"):format(a60.runs, before.runs, a60.perSec, before.perSec))
+    check("no frame of small phases goes over 2 ms; the few over 2 ms are one phase's own spike",
+          a60.over2piled == 0 and a144.over2piled == 0 and a60.over2 < before.over2 / 20,
+          ("%d vs %d"):format(a60.over2, before.over2))
+    check("at 30 fps the budget grows and every phase still keeps its rate (97 %+ of the runs)",
+          a30.runs >= before.runs * 0.97, ("%d / %d"):format(a30.runs, before.runs))
+    -- Order within a period: the pump before what reads it.
+    local t = 0.0
+    local S = Sched.new({ budget = 0.001, clock = function() return t end })
+    local order = {}
+    for _, n in ipairs({ "pump", "a", "b", "c" }) do
+        S:add(n, 0.1, function() order[#order + 1] = n t = t + 0.0006 end)
+    end
+    for f = 0, 11 do S:frame(f / 60) end
+    check("phases keep their order through a period, a few a frame",
+          table.concat(order, ","):sub(1, 15) == "pump,a,b,c,pump", table.concat(order, ","))
+    -- Fill phases (budget.lua's long jobs): their own rate, plus what a frame
+    -- leaves, and Sched.frameLeftUs tells them how much that is.
+    do
+        local ft = 0.0
+        local F = Sched.new({ budget = 0.001, clock = function() return ft end })
+        local fills, regular, sawLeft = 0, 0, nil
+        F:add("light", 0.1, function() regular = regular + 1 ft = ft + 0.0001 end)
+        F:add("long job", 0.1, function()
+            fills = fills + 1
+            local left = Sched.frameLeftUs()
+            sawLeft = sawLeft or left
+            ft = ft + math.min(0.0004, (left or 0) / 1e6)
+        end, nil, true)
+        for f = 0, 59 do ft = f / 60 F:frame(f / 60) end
+        check("a fill phase runs far more often than its rate, in the frames' spare budget, and is told what is left",
+              fills > 30 and regular >= 9 and regular <= 11 and sawLeft ~= nil and sawLeft <= 1000 and Sched.frameLeftUs() == nil,
+              ("%d long-job runs, %d light, left %s us"):format(fills, regular, tostring(sawLeft)))
+    end
+    -- Config.TickSlices = false: everything at every call, as before.
+    local W = Sched.new({ whole = 0.1, clock = function() return 0 end })
+    local n = 0
+    for _ = 1, 5 do W:add("x", 0.1, function() n = n + 1 end) end
+    W:frame(1.0) W:frame(1.0)
+    check("the whole tick runs every phase at every call (TickSlices = false)", n == 10, tostring(n))
+end
+
+do
+    -- The repeat notice says it at the repeated line's own level.
+    local L = require("log")
+    local lines = L.capture(function()
+        for _ = 1, 6 do L.info("conversation: a guest is talking - shown on their screen, not here") end
+        L.info("something else")
+        for _ = 1, 6 do L.warn("a real warning") end
+        L.info("and then")
+    end)
+    local infoNote, warnNote = nil, nil
+    for _, l in ipairs(lines) do
+        if l:find("repeated 3 more times", 1, true) then
+            if not infoNote then infoNote = l else warnNote = l end
+        end
+    end
+    check("an INFO line said again gets its repeat notice at INFO, a WARN line's at WARN",
+          infoNote ~= nil and infoNote:find("[INFO]", 1, true) ~= nil
+          and warnNote ~= nil and warnNote:find("[WARN]", 1, true) ~= nil,
+          tostring(infoNote) .. " / " .. tostring(warnNote))
+end
+
+do
+    -- The REAL phase table (main.lua buildPhases), sliced, as it ships: a
+    -- host in a session, 4 s of frames at 60 fps.
+    local S = require("sched").main
+    check("main.lua's tick is a scheduler of phases", S ~= nil and #S.list > 40, S and tostring(#S.list))
+    if S then
+        local savedWhole, savedOn, savedMode, savedClock = S.whole, S.onPhase, UE.GetNetMode, S.clock
+        S.whole = nil
+        -- Each phase costs 0.2 ms on the scheduler's clock (in the harness
+        -- they cost next to nothing, which would fit them all in one frame).
+        local fakeT = 0.0
+        S.clock = function() return fakeT end
+        UE.GetNetMode = function() return 2 end            -- a listen server
+        local ran, firstAt, k = {}, {}, 0
+        S.onPhase = function(n)
+            k = k + 1
+            ran[n] = (ran[n] or 0) + 1
+            firstAt[n] = firstAt[n] or k
+            fakeT = fakeT + 0.0002
+            if savedOn then savedOn(n) end
+        end
+        local base, err, most = os.clock() + 10, nil, 0
+        for f = 1, 240 do
+            local before = k
+            local okF, e = pcall(function()
+                UE.beginFrame()
+                S:frame(base + f / 60)
+                UE.endFrame()
+            end)
+            if not okF then err = e break end
+            if k - before > most then most = k - before end
+        end
+        local distinct = 0
+        for _ in pairs(ran) do distinct = distinct + 1 end
+        check("sliced, the real phases run without an error, all of them (host)",
+              err == nil and distinct >= #S.list - 1 and (ran["World.tickHost"] or 0) >= 20,
+              ("%s; %d of %d phases, World.tickHost x%s"):format(tostring(err), distinct, #S.list, tostring(ran["World.tickHost"])))
+        check("the pump comes before the phases that read what it delivered",
+              firstAt["Chan.pump"] ~= nil and firstAt["Bodies.tick"] ~= nil and firstAt["Chan.pump"] < firstAt["Bodies.tick"])
+        check("and they are spread: a frame runs a slice, not the whole table",
+              most < #S.list, ("at most %d phases in a frame of %d"):format(most, #S.list))
+        -- The session ends: nothing of the session runs in the frames after,
+        -- even before the tick phase notices.
+        UE.GetNetMode = function() return 0 end
+        local afterEnd = 0
+        S.onPhase = function(n) if n ~= "tick (menus, joining, session)" then afterEnd = afterEnd + 1 end end
+        for f = 241, 252 do pcall(function() S:frame(base + f / 60) end) end
+        check("a session that ended runs none of its phases in the frames after", afterEnd == 0, tostring(afterEnd))
+        S.whole, S.onPhase, UE.GetNetMode, S.clock = savedWhole, savedOn, savedMode, savedClock
+    end
 end
 
 if #failures > 0 then

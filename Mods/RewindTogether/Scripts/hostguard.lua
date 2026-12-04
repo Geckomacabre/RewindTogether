@@ -112,7 +112,13 @@ local WATCH_EVERY = 0.25    -- s: the host's edit-mode effect against its tool
 local depth = 0
 local nextWatch, nextMirror = 0, 0
 local stats = { windows = 0, widgets = 0, popups = 0, editMode = 0, design = 0,
-                cursor = 0, uiOnly = 0, view = 0, pause = 0, watch = 0, mirror = 0 }
+                cursor = 0, uiOnly = 0, view = 0, pause = 0, watch = 0, mirror = 0,
+                -- What the guard itself costs the host's frame, the guest's
+                -- action not counted: the snapshot and the put-back (a widget
+                -- list and a popup list each). REPORTED: host mouse jitter
+                -- while a guest plays; a machine drag opens a window every
+                -- 30 ms, so this is the number to read (rt.diag) first.
+                costMs = 0.0, costMaxMs = 0.0 }
 local toldClass = {}
 
 --------------------------------------------------------------------------
@@ -425,15 +431,21 @@ end
 function HostGuard.wrap(pc, fn)
     if depth > 0 or not UE.IsServer() then return fn() end
     depth = depth + 1
+    local t0 = clock()
     local okS, s = pcall(snapshot)
     pcall(muteSounds)
+    local t1 = clock()
     local r = table.pack(pcall(fn))
     depth = depth - 1
     stats.windows = stats.windows + 1
+    local t2 = clock()
     if okS and s then
         local okR, err = pcall(restore, s, pc)
         if not okR then Log.debug("host guard: %s", tostring(err)) end
     end
+    local ms = ((t1 - t0) + (clock() - t2)) * 1000.0
+    stats.costMs = stats.costMs + ms
+    if ms > stats.costMaxMs then stats.costMaxMs = ms end
     -- A tape the window put in a guest's hands while the host saves (F17).
     pcall(function() require("savecarry").afterWindow() end)
     if not r[1] then error(r[2], 0) end
@@ -498,9 +510,11 @@ end
 function HostGuard.report()
     return ("host guard: %d window(s); kept off the host: %d widget(s), %d popup(s), "
          .. "edit mode %d, highlight %d, cursor %d, input %d, camera %d, pause %d; "
-         .. "followed the tool %d (host) / %d (guest)"):format(
+         .. "followed the tool %d (host) / %d (guest); the guard's own cost %.3f ms a window "
+         .. "on average, %.2f ms at most"):format(
         stats.windows, stats.widgets, stats.popups, stats.editMode, stats.design, stats.cursor,
-        stats.uiOnly, stats.view, stats.pause, stats.watch, stats.mirror)
+        stats.uiOnly, stats.view, stats.pause, stats.watch, stats.mirror,
+        stats.windows > 0 and stats.costMs / stats.windows or 0.0, stats.costMaxMs)
 end
 
 function HostGuard._stats() return stats end

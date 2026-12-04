@@ -403,6 +403,53 @@ local function handTick(now)
     end
 end
 
+--[[
+    THE TOOL KEYS (E / V / B on the toolbar)
+
+    Each tool button (UI_Player_Tool-BASE "Update Input Key" @3736) prints
+    QueryKeysMappedToAction(its action) on THIS player's input subsystem. An
+    empty answer prints "None". It runs at the widget's Construct, on a
+    mouse/gamepad switch and on "Refresh UI". The game refreshes it from
+    Core_Player_Controller "Refresh Mapping UI" (@4551) through GetGameMode,
+    which is null on a guest (the stand-in only answers the HUD library). So
+    a guest's labels were computed once, when build() made the HUD, and never
+    again. A guest who joined while their own game sat at the till (Checkout
+    mapping: no Use/Tool keys) got "None" on all three for the whole session
+    (seen: 1.9.6, 3 Dec 2026, host log 23:37:30-23:38:18).
+
+    Here the guest does what Refresh Mapping UI does for the host: when its
+    controller's mapping flags change, the HUD's own "Refresh UI" (which
+    calls each tool button's Refresh UI) runs. It waits KEYS_DELAY because
+    AddMappingContext without bForceImmediately applies a tick later.
+]]
+local KEYS_DELAY = 0.5
+local keys = { sig = nil, due = nil, refreshed = 0 }
+
+local function mappingSig(pc)
+    local function b(name) return UE.TryGet(pc, name) == true and "1" or "0" end
+    return b("Walking Mapping Context is Enable") .. b("Machine Mapping Context is Enable")
+        .. b("Design Mode Mapping Context is Enable")
+end
+
+local function keysTick(now)
+    local pc = UE.GetPlayerController()
+    if not alive(pc) then return end
+    local sig = mappingSig(pc)
+    if sig ~= keys.sig then
+        keys.sig, keys.due = sig, now + KEYS_DELAY
+    end
+    if keys.due and now >= keys.due then
+        keys.due = nil
+        local w = Hud.find()
+        if w and UE.TryCall(w, "Refresh UI") then
+            keys.refreshed = keys.refreshed + 1
+            Log.debug("guest HUD: tool keys refreshed (mapping %s)", sig)
+        end
+    end
+end
+Hud._keysTick = keysTick     -- tests
+Hud._keys = function() return keys end
+
 --- Guest side, every tick: the HUD, then what it shows about your hands.
 function Hud.tick(now)
     if not UE.IsClient() then return end
@@ -410,6 +457,7 @@ function Hud.tick(now)
     if created then
         standInTick(now)
         handTick(now)
+        keysTick(now)
     end
 end
 
@@ -491,6 +539,7 @@ function Hud.reset()
     questHidden = false
     standIn.nextCheck, standIn.wait, standIn.lastProblem = 0, CHECK_EVERY, nil
     hand.next = 0
+    keys.sig, keys.due = nil, nil
 end
 
 function Hud.init(config)

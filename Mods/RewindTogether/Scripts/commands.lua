@@ -63,6 +63,7 @@ local HELP = {
     { "rt.native [test]",  "The native helper (RewindNative.dll): status, or HOST: prove the guest redirect" },
     { "rt.config",         "Check config.lua for mistakes" },
     { "rt.diag",           "Dump diagnostics for bug reports" },
+    { "rt.sharelog [on|off|verbose|ask|history]", "GUEST: send your log to the host (on/off); HOST: ask the guests for theirs" },
     { "rt.help",           "This list" },
 }
 
@@ -495,6 +496,29 @@ handlers["rt.config"] = function(_, dev)
     return true
 end
 
+handlers["rt.sharelog"] = function(params, dev)
+    local S = require("sharelog")
+    local what = (params[1] or ""):lower()
+    if what == "on" or what == "off" then
+        S.set(what == "on", "rt.sharelog " .. what)
+    elseif what == "verbose" then
+        S.setVerbose(true)
+        out(dev, "share log: INFO lines too (rt.sharelog quiet: warnings and errors only)")
+    elseif what == "quiet" then
+        S.setVerbose(false)
+    elseif what == "ask" or what == "history" then
+        if UE.IsServer() and not UE.IsStandalone() then
+            out(dev, S.ask(what == "history") and "share log: asked every guest" or "share log: nobody to ask yet")
+        elseif what == "history" then
+            out(dev, ("share log: %d earlier line(s) queued for the host"):format(S.sendHistory()))
+        else
+            out(dev, "share log: only the host asks")
+        end
+    end
+    out(dev, S.report())
+    return true
+end
+
 handlers["rt.diag"] = function(_, dev)
     local p = P2P.stats()
     out(dev, "==== Rewind Together diagnostics ====")
@@ -672,6 +696,12 @@ function Commands.init(config)
     -- (F10 opens the console).
     bind(cfg.Keys.ChooseCharacter or "F4", "choose character", function()
         require("character").choose()
+    end)
+
+    -- Only does anything while the host's request for the guest's log is
+    -- open (sharelog.lua). F3: neither the game nor the mod uses it.
+    bind(cfg.Keys.ShareLog or "F3", "share log with the host", function()
+        require("sharelog").accept()
     end)
 
     -- Guest presses are forwarded by guestinput.lua now - every one of the

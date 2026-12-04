@@ -249,6 +249,10 @@ local function readLook(npc, id, code)
                 specs[#specs + 1] = s
             end
             look[key .. "m"] = table.concat(specs, "^")
+            -- Where it sits on the head socket (see "ON THE HEAD, WHERE THE
+            -- HOST HAS IT" in applyLook).
+            local rel = UE.vec(UE.TryGet(c, "RelativeLocation"))
+            if rel then look[key .. "l"] = ("%.2f,%.2f,%.2f"):format(rel.X, rel.Y, rel.Z) end
         end
     end
     local slots = MAX_SLOTS
@@ -738,6 +742,25 @@ local function applyLook(npc, look)
     -- hair sat at the capsule's centre, inside the body (measured). It is the
     -- NPC's own event: three K2_AttachToComponent calls to HeadTop_EndSocket.
     pcall(function() npc["Attach Child to Skeletal"](npc) end)
+    -- ON THE HEAD, WHERE THE HOST HAS IT. REPORTED: "some npcs with sunglasses
+    -- look broken and their eyes bulge out". Attach Child to Skeletal snaps
+    -- each piece onto HeadTop_EndSocket (LocationRule SnapToTarget: relative
+    -- location 0), and the NPC's own Facial-Accesory loader then ADDS a
+    -- per-genre offset - Vec(0,1,2.5) for genre 2 (AI_Base_Character
+    -- OnLoaded_2B03 @1154-@1501). A guest's copy runs neither half, and the
+    -- attach just above zeroes the piece: the glasses sat 2.5 cm down in the
+    -- face with the eyes through them. So each piece goes back to the host's
+    -- own relative location, after the attach.
+    for key, comp in pairs(HEAD) do
+        local x, y, z = (look[key .. "l"] or ""):match("^([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)$")
+        local c = x and UE.TryGet(npc, comp) or nil
+        if UE.valid(c) and look[key] ~= "" then
+            local v = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }
+            if math.abs(v.X) < 100 and math.abs(v.Y) < 100 and math.abs(v.Z) < 100 then
+                pcall(UE.withHit, function(hit) c:K2_SetRelativeLocation(v, false, hit, false) end)
+            end
+        end
+    end
 
     dressBody(mesh, look)
 

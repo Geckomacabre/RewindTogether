@@ -90,6 +90,24 @@ public sealed class DiagnosticsViewModel : ObservableObject
     }
 
     public string DiscordStatusText => _main.DiscordStatusText;
+
+    /// <summary>
+    /// "Send my Rewind Together log to the host": Config.ShareLogWithHost in the installed mod's
+    /// config.lua (sharelog.lua), changed on that one line only. Off when the mod is not installed.
+    /// </summary>
+    public bool ShareLogWithHost
+    {
+        get => ModConfigFile.ReadFile(ModConfigFile.PathFor(_main.Game), ModConfigFile.ShareLogWithHost) == true;
+        set
+        {
+            string? path = ModConfigFile.PathFor(_main.Game);
+            if (path is null)
+                _main.Notify("Install Rewind Together first - this switch lives in its config.lua.", "warn");
+            else if (!ModConfigFile.WriteFile(path, ModConfigFile.ShareLogWithHost, value))
+                _main.Notify("config.lua could not be changed (is it read-only or open elsewhere?).", "bad");
+            Raise();
+        }
+    }
     public void RaiseDiscordStatus() => Raise(nameof(DiscordStatusText));
 
     public string LastBackup => SaveBackup.LatestBackup(_main.Paths.BackupsDir) is { } b

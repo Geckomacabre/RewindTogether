@@ -373,6 +373,7 @@ local ACTION_SEQ_MID  = 16               -- the number that rides as no fraction
 local ACTION_SEQ_TOL  = 0.008
 local ACTION_AGAIN    = { 0.05, 0.2 }    -- s: the second copy after the first, the third after the second
 local ACTION_SEEN_FOR = 3.0              -- s a number counts as heard
+local COPY_GAP        = 0.5              -- s: a copy is never this far behind the one before it AND the next number
 local RESENDS_MAX     = 64
 local actionSeq       = 0
 local resends         = {}               -- guest: presses with copies still to send (numbers only)
@@ -617,6 +618,20 @@ function Chan.installUpstreamReceiver()
                         local id = ("%s#%d#%d#%.2f#%.2f#%.1f#%.1f#%.1f"):format(name, code, seq,
                             tonumber(r.Pitch) or 0, tonumber(r.Yaw) or 0, l.X, l.Y, l.Z)
                         local heard = not streams[code] and seenAction[id] or nil
+                        -- The numbers come round every ACTION_SEQ_MOD presses. Thirty-
+                        -- two clicks on one stack of bills inside ACTION_SEEN_FOR
+                        -- (2.6 s at 80 ms) brought back a number already heard with
+                        -- the same aim, and every click from then on was dropped as a
+                        -- "copy" (user report, 1.9.6: fast money clicks lost). The
+                        -- press right after the newest one acted on cannot be a copy
+                        -- of anything still in flight: that press was never acted on
+                        -- or held. Copies are a quarter of a second apart, so an
+                        -- earlier sighting half a second old is the older press.
+                        local st0 = newestSeq[name]
+                        if heard and st0 and (seq - st0.seq) % ACTION_SEQ_MOD == 1 and (now - heard) >= COPY_GAP then
+                            heard = nil
+                            stats.wrapped = (stats.wrapped or 0) + 1
+                        end
                         if heard and (now - heard) < ACTION_SEEN_FOR then
                             stats.copies = (stats.copies or 0) + 1
                             return

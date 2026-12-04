@@ -88,14 +88,14 @@ end
 --------------------------------------------------------------------------
 
 local started        = false
+local TS             = { inSession = false, sched = nil }   -- the sliced tick (buildPhases)
 local lastNetMode    = -1
-local lastSweep      = 0
-local lastRosterPoll = 0
 local lastDiscovery  = 0
 local bootTime       = os.clock()
 local autoJoinDone   = false
 
-local TICK_MS          = 100     -- 10 Hz driver; sub-systems rate-limit themselves
+local TICK_MS          = 100     -- the phases' period (10 Hz); sub-systems rate-limit themselves
+local FRAME_MS         = 1       -- the loop: every frame, a slice of the phases (sched.lua)
 local FAST_MS          = 33      -- the network pump between ticks (see start())
 local SWEEP_INTERVAL   = 0.5     -- seconds between replication slices (one class each): the whole list in ~14 s
 local ROSTER_INTERVAL  = 2.0
@@ -106,7 +106,6 @@ local JOIN_GRACE       = 15.0    -- connecting crosses the internet, so allow lo
 
 local CONNECT_POLL = 2.0     -- seconds between checks for a Steam join request
 
-local lastNametag     = 0
 local lastPlayerCount = 0
 local lastConnectPoll = 0
 
@@ -260,7 +259,7 @@ end
 
 local function tick()
     local now = os.clock()
-    UE.beginFrame()
+    -- (UE.beginFrame: once a frame, in the loop's body.)
 
     -- Does nothing unless RewindTogether.devbridge exists (see devbridge.lua).
     DevBridge.tick(now)
@@ -273,6 +272,7 @@ local function tick()
     -- driver rather than a scan.
     local mode = UE.GetNetMode()
     local inSession = (mode == 2 or mode == 3)
+    TS.inSession = inSession
 
     -- Keep trying to bind the Steam API until it comes up; Steam initialises
     -- after the game window, so this will not succeed on the first tick.
@@ -440,6 +440,7 @@ local function tick()
             require("storeedits").reset()
             require("achievements").reset()
             require("savecarry").reset()
+            require("sharelog").reset()
         end
     end
 
@@ -459,135 +460,139 @@ local function tick()
         phase("Net.checkJoinFailed") Net.checkJoinFailed()
     end
 
-    if not inSession then return end
+end
 
-    -- The receive side of the engine-connection channel. Installed here rather
-    -- than at boot because the hook only matters once there is a session, and
-    -- installing it costs nothing to retry.
-    phase("Chan.installReceiver") Chan.installReceiver()
-    -- Deliver what the RPC hooks queued - here, between engine frames, never
-    -- inside the hooks (rpcchan.lua, above dispatch()).
-    phase("Chan.pump") Chan.pump()
-    if UE.IsServer() then phase("Chan.installUpstreamReceiver") Chan.installUpstreamReceiver() end
-
-    if Config.UseSteamP2P == true then
-        P2P.poll()
-        Net.helloTick(now)
+--[[
+    THE TICK IN SLICES (sched.lua). MEASURED: everything below ran in one
+    frame every 100 ms, ~6 ms of Lua and spikes to 27 ms on the host - the
+    host's mouse jitter. Now each is a phase of its own: every frame the ones
+    that are due run, in this order, until the frame's budget (Config.
+    TickBudgetMs, 1 ms by default) is spent, and the next frame carries on.
+    Same order, same rates, spread over the frames between.
+]]
+local function buildPhases()
+    local S = require("sched").new({
+        budget = (tonumber(Config.TickBudgetMs) or 1.0) / 1000.0,
+        clock = os.clock,
+        onPhase = phase,
+        -- Config.TickSlices = false: the whole tick at once, ten times a
+        -- second, as before 1.9.7.
+        whole = (Config.TickSlices == false) and TICK_MS / 1000.0 or nil,
+    })
+    TS.sched = S
+    require("sched").main = S       -- rt.prof and the smoke test drive the real table
+    -- In a session NOW: the tick phase notes it, and the net mode is read
+    -- again (cheap: the cached net driver) so nothing runs for up to a period
+    -- after a session ended - the old tick's early return.
+    local function sess()
+        if not TS.inSession then return false end
+        local m = UE.GetNetMode()
+        return m == 2 or m == 3
     end
-    phase("Replication.drainPending") Replication.drainPending()
-    if UE.IsClient() then
-        phase("Replication.patchGuestMovement") Replication.patchGuestMovement()
+    local function host() return sess() and UE.IsServer() end
+    -- The long jobs budget.lua slices (1.9.7, fix/1.9.7-ghosts) also get what
+    -- a frame leaves (sched.lua FILL PHASES) - only with budget.lua there:
+    -- without it, each of these does its whole pass at every call.
+    local slicing = pcall(require, "budget")
+    local FILL = { ["World.tickHost"] = true, ["SkinSync.tickHost"] = true, ["NpcSync.tickHost"] = true,
+                   ["Thrown.tick"] = true, ["Replication.sweep"] = true, ["Reconcile.tickGuest"] = true,
+                   ["Chan.pump"] = true }
+    local function add(name, every, fn, when) S:add(name, every, fn, when, slicing and FILL[name] or nil) end
+    -- A phase of a module another 1.9.7 branch brings (tapeart, reconcile,
+    -- questmarks, doors, ...): in its place in the order already, a no-op
+    -- until that module - and that function - is there. Looked for once.
+    local found = {}
+    local function opt(mod, fnName)
+        return function(now)
+            local m = found[mod]
+            if m == nil then
+                local ok, got = pcall(require, mod)
+                m = (ok and type(got) == "table") and got or false
+                found[mod] = m
+            end
+            if m and type(m[fnName]) == "function" then m[fnName](now) end
+        end
     end
+    local T = TICK_MS / 1000.0
 
-    -- A connected player with no pawn sees nothing but black, and neither end
-    -- reports anything wrong, so this has to be noticed rather than waited on.
-    phase("Spawn.tickHost") Spawn.tickHost(now)
-    phase("Spawn.tickClient") Spawn.tickClient(now)
+    add("tick (menus, joining, session)", T, tick)
 
-    -- Purely local: each machine puts a borrowed body on the pawns it can see
-    -- and skips its own, so this needs no authority and no agreement with the
-    -- other side.
-    phase("Bodies.tick") Bodies.tick(now)
-    -- Also purely local: the other players' flashlights and rain stay on
-    -- their own screens (remotefx.lua).
-    phase("RemoteFx.tick") require("remotefx").tick(now)
-    -- A text sign, poster or shelf title edited on one screen, in the store
-    -- for everyone (storeedits.lua).
-    phase("StoreEdits.tick") require("storeedits").tick(now)
-    -- Your own choice of how you look to the others (F4), and theirs, here.
-    phase("Character.tick") Character.tick(now)
-
-    -- Guest-side, once: the client has no GameMode, which is the one object
-    -- the HUD, the clock, the money and every store terminal read from. Build
-    -- one and find out. Behind a crash breadcrumb; see localgm.lua.
-    phase("LocalGM.tick") LocalGM.tick(now)
-    -- The build-mode stripes on a guest (worldsync.lua). LocalGM.stripesTick
-    -- swept for OverlayMaterials, a theory 1.7.0 measured and disproved.
-    phase("World.guestTick") World.guestTick(now, Config)
-    -- Walls, floors, ceilings and furniture in the host's skins (skinsync.lua).
-    phase("SkinSync.tickGuest") SkinSync.tickGuest(now)
-    -- The town's NPCs: no strays of the guest's own, bubbles facing it (npcsync.lua).
-    phase("NpcSync.tickGuest") NpcSync.tickGuest(now)
-    -- What the guest's own game does that the host must hear about (the till).
-    phase("GuestInput.tickGuest") GuestInput.tickGuest()
-    -- The office computer's pages, from the host (computer.lua).
-    phase("Computer.tickGuest") Computer.tickGuest(now)
-    -- The catalogue, the expansion map, the sidewalk sign, the level board (uimachines.lua).
-    phase("UIM.tickGuest") UIM.tickGuest(now)
-    -- The staff book's pages and the calendar's rewards (staffbook.lua, calendar.lua).
-    phase("StaffBook.tickGuest") StaffBook.tickGuest(now)
-    phase("Calendar.tickGuest") Calendar.tickGuest(now)
-    -- The repair desk and the console rental (repairs.lua).
-    phase("Repairs.tickGuest") Repairs.tickGuest(now)
-    -- Holographic tapes and game cartridges on the material their product
-    -- asks for, not the one built before it arrived (tapeart.lua).
-    phase("TapeArt.tickGuest") require("tapeart").tickGuest(now)
-    -- A conversation the host stopped saying closes (talksync.lua).
-    phase("TalkSync.tickGuest") TalkSync.tickGuest()
-
-    -- Guest-side: the money/clock HUD only a GameMode ever builds. hud.lua.
-    phase("Hud.tick") Hud.tick(now)
-    phase("CarrySync.tickGuest") CarrySync.tickGuest(now)
-    -- A guest's own bills and coins at the till (tillmoney.lua).
-    phase("TillMoney.tickGuest") TillMoney.tickGuest(now)
-    -- Things the host moves glide on this screen too, not in tenth-of-a-second
-    -- jumps (propsmooth.lua). Guest only. (No local here: the chunk is near
-    -- Lua's limit of 200.)
-    phase("PropSmooth.tickGuest") require("propsmooth").tickGuest(now)
-    -- What is left of any ghost: things where the host does not have them (reconcile.lua).
-    phase("Reconcile.tickGuest") require("reconcile").tickGuest(now)
-    -- A guest's own edit-mode effect follows its own tool (hostguard.lua).
-    phase("HostGuard.tickGuest") require("hostguard").tickGuest(now)
-    -- The host's tutorial popups and quest list, on this screen (tutorials.lua).
-    phase("Tutorials.tickGuest") require("tutorials").tickGuest(now)
-    -- The quests' "go here" markers (a phone reservation's tape) (questmarks.lua).
-    phase("QuestMarks.tickGuest") require("questmarks").tickGuest(now)
-    -- The end-of-day summary's buttons, clicked here, to the host (dayend.lua).
-    phase("DayEnd.tickGuest") require("dayend").tickGuest(now)
-
-    if UE.IsServer() then
-        phase("World.tickHost") World.tickHost(now)
-        phase("SkinSync.tickHost") SkinSync.tickHost(now)
-        phase("NpcSync.tickHost") NpcSync.tickHost(now)
-        -- Thrown things, where they land (thrown.lua).
-        phase("Thrown.tick") Thrown.tick(now)
-        phase("GuestInput.tickHost") GuestInput.tickHost()
-        -- Trust in a guest's position, back after the host moved them (replication.lua).
-        phase("Replication.restoreTrust") Replication.restoreTrust()
-        -- The end-of-day summary, to the guests (dayend.lua).
-        phase("DayEnd.tickHost") DayEnd.tickHost(now)
-        -- A guest's conversations, on the guest's screen (talksync.lua).
-        phase("TalkSync.tickHost") TalkSync.tickHost(now)
-        phase("Sync.tickHost") Sync.tickHost(now)
-        -- The machines' animations, to the guests (mirror.lua).
-        phase("Mirror.tickHost") Mirror.tickHost(now)
-        phase("Conc.tickHost") Conc.tickHost(now)
-        phase("UIM.tickHost") UIM.tickHost(now)
-        phase("StaffBook.tickHost") StaffBook.tickHost(now)
-        phase("Calendar.tickHost") Calendar.tickHost(now)
-        phase("Repairs.tickHost") Repairs.tickHost(now)
-        -- The host's edit-mode effect follows the host's tool, whoever
-        -- switched it (hostguard.lua).
-        phase("HostGuard.tickHost") require("hostguard").tickHost(now)
-        -- A popup a guest caused goes to that guest; the quest list to all.
-        phase("Tutorials.tickHost") require("tutorials").tickHost(now)
-        phase("QuestMarks.tickHost") require("questmarks").tickHost(now)
-        -- Every door open or shut, usable or not, as here (doors.lua).
-        phase("Doors.tickHost") require("doors").tickHost(now)
-        -- What a guest's own action earned, on its Steam account too.
-        phase("Achievements.tick") require("achievements").tick(now)
-        phase("SaveCarry.tick") require("savecarry").tick(now)
-    end
-
-    if (now - lastSweep) > SWEEP_INTERVAL then
-        lastSweep = now
-        phase("Replication.sweep") Replication.sweep()
-    end
-    phase("Replication.tickHost") Replication.tickHost(now)
-
-    if (now - lastRosterPoll) > ROSTER_INTERVAL then
-        lastRosterPoll = now
-        phase("Players.refreshRoster") Players.refreshRoster()
+    -- The receive side of the engine-connection channel, and delivering what
+    -- the RPC hooks queued - before every phase that reads what it delivers.
+    add("Chan.pump", T, function(now)
+        phase("Chan.installReceiver") Chan.installReceiver()
+        phase("Chan.pump") Chan.pump()
+        if UE.IsServer() then phase("Chan.installUpstreamReceiver") Chan.installUpstreamReceiver() end
+        if Config.UseSteamP2P == true then
+            P2P.poll()
+            Net.helloTick(now)
+        end
+        phase("Replication.drainPending") Replication.drainPending()
+        if UE.IsClient() then
+            phase("Replication.patchGuestMovement") Replication.patchGuestMovement()
+        end
+    end, sess)
+    -- A connected player with no pawn sees nothing but black.
+    add("Spawn.tick", T, function(now)
+        phase("Spawn.tickHost") Spawn.tickHost(now)
+        phase("Spawn.tickClient") Spawn.tickClient(now)
+    end, sess)
+    -- Purely local: the borrowed bodies, flashlights and rain, store edits,
+    -- the looks (bodies.lua, remotefx.lua, storeedits.lua, character.lua).
+    add("Bodies.tick", T, function(now) Bodies.tick(now) end, sess)
+    add("RemoteFx.tick", T, function(now) require("remotefx").tick(now) end, sess)
+    add("StoreEdits.tick", T, function(now) require("storeedits").tick(now) end, sess)
+    add("Character.tick", T, function(now) Character.tick(now) end, sess)
+    -- Guest side (each returns at once on the host).
+    add("LocalGM.tick", T, function(now) LocalGM.tick(now) end, sess)
+    add("World.guestTick", T, function(now) World.guestTick(now, Config) end, sess)
+    add("SkinSync.tickGuest", T, function(now) SkinSync.tickGuest(now) end, sess)
+    add("NpcSync.tickGuest", T, function(now) NpcSync.tickGuest(now) end, sess)
+    add("GuestInput.tickGuest", T, function() GuestInput.tickGuest() end, sess)
+    add("Computer.tickGuest", T, function(now) Computer.tickGuest(now) end, sess)
+    add("UIM.tickGuest", T, function(now) UIM.tickGuest(now) end, sess)
+    add("StaffBook.tickGuest", T, function(now) StaffBook.tickGuest(now) end, sess)
+    add("Calendar.tickGuest", T, function(now) Calendar.tickGuest(now) end, sess)
+    add("Repairs.tickGuest", T, function(now) Repairs.tickGuest(now) end, sess)
+    add("TapeArt.tickGuest", T, opt("tapeart", "tickGuest"), sess)
+    add("TalkSync.tickGuest", T, function() TalkSync.tickGuest() end, sess)
+    add("Hud.tick", T, function(now) Hud.tick(now) end, sess)
+    add("CarrySync.tickGuest", T, function(now) CarrySync.tickGuest(now) end, sess)
+    add("TillMoney.tickGuest", T, function(now) TillMoney.tickGuest(now) end, sess)
+    add("PropSmooth.tickGuest", T, function(now) require("propsmooth").tickGuest(now) end, sess)
+    add("Reconcile.tickGuest", T, opt("reconcile", "tickGuest"), sess)
+    add("HostGuard.tickGuest", T, function(now) require("hostguard").tickGuest(now) end, sess)
+    add("Tutorials.tickGuest", T, function(now) require("tutorials").tickGuest(now) end, sess)
+    add("QuestMarks.tickGuest", T, opt("questmarks", "tickGuest"), sess)
+    add("DayEnd.tickGuest", T, opt("dayend", "tickGuest"), sess)
+    add("ShareLog.tick", T, function(now) require("sharelog").tick(now) end, sess)
+    -- Host side.
+    add("World.tickHost", T, function(now) World.tickHost(now) end, host)
+    add("SkinSync.tickHost", T, function(now) SkinSync.tickHost(now) end, host)
+    add("NpcSync.tickHost", T, function(now) NpcSync.tickHost(now) end, host)
+    add("Thrown.tick", T, function(now) Thrown.tick(now) end, host)
+    add("GuestInput.tickHost", T, function() GuestInput.tickHost() end, host)
+    add("Replication.restoreTrust", T, function() Replication.restoreTrust() end, host)
+    add("DayEnd.tickHost", T, function(now) DayEnd.tickHost(now) end, host)
+    add("TalkSync.tickHost", T, function(now) TalkSync.tickHost(now) end, host)
+    add("Sync.tickHost", T, function(now) Sync.tickHost(now) end, host)
+    add("Mirror.tickHost", T, function(now) Mirror.tickHost(now) end, host)
+    add("Conc.tickHost", T, function(now) Conc.tickHost(now) end, host)
+    add("UIM.tickHost", T, function(now) UIM.tickHost(now) end, host)
+    add("StaffBook.tickHost", T, function(now) StaffBook.tickHost(now) end, host)
+    add("Calendar.tickHost", T, function(now) Calendar.tickHost(now) end, host)
+    add("Repairs.tickHost", T, function(now) Repairs.tickHost(now) end, host)
+    add("HostGuard.tickHost", T, function(now) require("hostguard").tickHost(now) end, host)
+    add("Tutorials.tickHost", T, function(now) require("tutorials").tickHost(now) end, host)
+    add("QuestMarks.tickHost", T, opt("questmarks", "tickHost"), host)
+    add("Doors.tickHost", T, opt("doors", "tickHost"), host)
+    add("Achievements.tick", T, function(now) require("achievements").tick(now) end, host)
+    add("SaveCarry.tick", T, function(now) require("savecarry").tick(now) end, host)
+    -- Slower ones, at their own rates.
+    add("Replication.sweep", SWEEP_INTERVAL, function() Replication.sweep() end, sess)
+    add("Replication.tickHost", T, opt("replication", "tickHost"), sess)
+    add("Players.refreshRoster", ROSTER_INTERVAL, function()
+        Players.refreshRoster()
 
         -- Poll-based join/leave. The engine's PostLogin/Logout are plain C++
         -- virtuals with no reflection data, so they cannot be hooked; counting
@@ -599,27 +604,21 @@ local function tick()
                 Overlay.push(("A player joined (%d in store)"):format(n))
                 phase("Replication.sweepAll") Replication.sweepAll()
             elseif lastPlayerCount > 0 and n < lastPlayerCount then
-                -- This is the ONLY place a departure gets reported. The engine's
-                -- Logout is a plain C++ virtual with no reflection data, and the
-                -- K2_ variant does not fire on this build, so the hook that was
-                -- supposed to say this never runs. Pushing it to the overlay
-                -- alone meant that with SafeMode on - the default - a player
-                -- leaving produced no record anywhere, which is exactly the gap
-                -- that made a crash during a guest's departure hard to read.
+                -- This is the ONLY place a departure gets reported. The
+                -- engine's Logout is a plain C++ virtual with no reflection
+                -- data, and its K2_ variant does not fire on this build, so
+                -- with SafeMode on a player leaving would otherwise leave no
+                -- record anywhere.
                 Log.info("a player left (%d connected)", n)
                 Overlay.push(("A player left (%d in store)"):format(n))
                 Players.clearNametags()
             end
             lastPlayerCount = n
         end
-    end
-
-    if (now - lastNametag) > NAMETAG_INTERVAL then
-        lastNametag = now
-        phase("Players.updateNametags") Players.updateNametags()
-    end
-
-    phase("Overlay.tick") Overlay.tick()
+    end, sess)
+    add("Players.updateNametags", NAMETAG_INTERVAL, function() Players.updateNametags() end, sess)
+    add("Overlay.tick", T, function() Overlay.tick() end, sess)
+    return S
 end
 
 --------------------------------------------------------------------------
@@ -713,6 +712,7 @@ local function start()
     require("doors").init()
     require("storeedits").init()
     require("achievements").init()
+    require("sharelog").init(Config)
     World.init()
     SkinSync.init(Config)
     NpcSync.init(Config)
@@ -752,15 +752,22 @@ local function start()
     --
     -- So: when this UE4SS has the delayed-action system's game-thread loop,
     -- use it, and no Lua of ours ever runs off the game thread.
+    local S = buildPhases()
     local function body()
-        Log.guard("tick", tick)
+        UE.beginFrame()
+        Log.guard("tick", function() S:frame(os.clock()) end)
         -- Whatever the tick found is only good for this frame (ue.lua).
         UE.endFrame()
         phase(Safety.IDLE)
     end
     if type(LoopInGameThreadWithDelay) == "function"
-       and pcall(LoopInGameThreadWithDelay, TICK_MS, function() body() return false end) then
-        Log.info("tick loop: on the game thread (LoopInGameThreadWithDelay)")
+       and pcall(LoopInGameThreadWithDelay, S.whole and TICK_MS or FRAME_MS, function() body() return false end) then
+        if S.whole then
+            Log.info("tick loop: on the game thread (LoopInGameThreadWithDelay), whole, 10 Hz (Config.TickSlices = false)")
+        else
+            Log.info("tick loop: on the game thread (LoopInGameThreadWithDelay), every frame in slices of %.1f ms",
+                     S.budget * 1000.0)
+        end
         -- The network between ticks: a guest's press reaches the host's
         -- replay, and the host's answer the guest's screen, within ~33 ms
         -- instead of waiting up to a tick on each side (three ticks per scan
@@ -794,6 +801,8 @@ local function start()
         end
         pcall(LoopInGameThreadWithDelay, FAST_MS, function() Log.guard("fast net", fast) return false end)
     else
+        -- Ten times a second only here: each pass runs everything.
+        S.whole = TICK_MS / 1000.0
         LoopAsync(TICK_MS, function()
             ExecuteInGameThread(body)
             return false   -- keep looping

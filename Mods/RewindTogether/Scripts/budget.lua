@@ -31,6 +31,13 @@ function Budget.setClock(fn) clockFn = fn end
 --- A check that turns true once `us` microseconds have gone.
 function Budget.over(us)
     local t0, limit = Budget.now(), us or Budget.US
+    -- One budget with the per-frame scheduler (sched.lua): never more than
+    -- what is left of this frame, with a small floor so a job always moves.
+    if not us and not clockFn then
+        local okS, Sched = pcall(require, "sched")
+        local left = okS and Sched.frameLeftUs and Sched.frameLeftUs() or nil
+        if left then limit = math.max(200, math.min(limit, left)) end
+    end
     return function() return Budget.now() - t0 >= limit end
 end
 

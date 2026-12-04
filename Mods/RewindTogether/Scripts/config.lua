@@ -511,6 +511,7 @@ Config.Keys = {
     ToggleChat  = "F8",   -- chat
     InviteFriends = "F9", -- open Steam's invite window
     ChooseCharacter = "F4",  -- the character screen (also in the pause menu: Character)
+    ShareLog    = "F3",   -- GUEST: accept the host's request for your log (only while it is asked)
     -- Was TAB, which is also the game's own "rotate object" key (read off its
     -- input mappings in 1.7.0). rt.players does the same job.
     TogglePlayerList = "",
@@ -527,5 +528,21 @@ Config.LogLevel = "info"
 
 -- Also write to RewindTogether.log next to the game's own log.
 Config.LogToFile = true
+
+-- As a GUEST: send your Rewind Together log lines (warnings and errors) to
+-- the host while you are in their store, so they can report the bugs you
+-- hit. Windows paths, user names and Steam IDs are taken out first; nothing
+-- else (no saves) is sent. Off unless you turn it on here, in the launcher
+-- (DIAGNOSTICS), with  rt.sharelog on , or by accepting the host's request.
+Config.ShareLogWithHost = false
+-- With the above: also the INFO lines (more detail, more traffic).
+Config.ShareLogVerbose = false
+
+-- The mod's tick, in small slices every frame (sched.lua): each part keeps its
+-- own rate, and a frame runs at most about TickBudgetMs of them. MEASURED on
+-- a host before (1.9.6): the whole tick in one frame every 100 ms, ~6 ms and
+-- spikes to 27 ms - felt as mouse jitter. false: the old whole tick.
+Config.TickSlices = true
+Config.TickBudgetMs = 1.0
 
 return Config

@@ -593,12 +593,17 @@ local function applySign(fields)
         if f and UE.TrySet(sign, "Font", f) then UE.TryCall(sign, "Set StoreName Visual") end
     end
     -- Compared with what the sign SAYS, not with what was last written: a
-    -- local GameMode loading its own save puts its own name back.
-    if textOf(UE.TryGet(sign, "Name")) == fields.n then return end
+    -- local GameMode loading its own save puts its own name back. Name,
+    -- colour and size each count. Until 1.9.7 only the name did, so a host
+    -- whose sign kept the default name ("RETRO REWIND", as on the guest's
+    -- own sign) never had its colour or size mirrored (user report, 1.9.6).
+    local cur = World.signFields(sign)
+    local nameSame = cur.n == fields.n
+    if nameSame and (not fields.c or cur.c == fields.c) and (not fields.s or cur.s == fields.s) then return end
 
     -- UE.setText: a plain FText write runs 8 bytes past Name into Color (ue.lua);
-    -- Color was rewritten right after, which hid it.
-    local ok = UE.setText(sign, "Name", fields.n)
+    -- Color is rewritten right after, which hides it.
+    local ok = nameSame or UE.setText(sign, "Name", fields.n)
     if fields.c then
         local r, g, b, a = fields.c:match("([%d%.%-]+),([%d%.%-]+),([%d%.%-]+),([%d%.%-]+)")
         if r then
