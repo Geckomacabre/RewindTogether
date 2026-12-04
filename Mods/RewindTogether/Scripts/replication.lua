@@ -62,6 +62,7 @@ local childChecked = {}
 -- The list is fetched again each call (actors are never kept across frames).
 local SWEEP_CHUNK = 120
 local sweepOffset = 0
+local sweepingAll = false     -- sweepAll's own pass: no burst, no hint (it is the full pass)
 
 --------------------------------------------------------------------------
 
@@ -516,6 +517,7 @@ function Replication.sweep()
                 end
             end
             local hasChild = childClasses[want] == true
+            local patchedHere = 0
             local first = sweepOffset + 1
             local last = math.min(#list, sweepOffset + SWEEP_CHUNK)
             if last >= #list then
@@ -537,11 +539,15 @@ function Replication.sweep()
                             unreplicateChild(actor, want)
                         else
                             if not hasChild then patchClassOnce(actor, want, isPawn) end
-                            if patchInstance(actor, isPawn) then patched = patched + 1 end
+                            if patchInstance(actor, isPawn) then
+                                patched = patched + 1
+                                patchedHere = patchedHere + 1
+                            end
                         end
                     end
                 end
             end
+            if patchedHere > 0 and not sweepingAll then Replication._hostPatched(want, patchedHere) end
         end
     end
 
@@ -577,15 +583,46 @@ end
 local guestCursor = 1
 local guestNextSlice = 0
 local guestFixed = 0
-local GUEST_SLICE_EVERY = 2.0     -- seconds per slice: the whole list in ~14 s
+--[[
+    GHOSTS ON A GUEST (REPORTED, live, 3-4 Dec 2026, 1.9.6, the friend on a
+    guest: "he's seeing stuff where it isn't"). His own log: "21 actor(s) were
+    ignoring the host's movement updates" at 23:55:05, 22 at 23:56:00, 4 at
+    23:56:19 - right after the day start at 23:54:17 - and singles through the
+    session. Each of those sat where it had first arrived until this check
+    came round to its class: one class every 2 s over 26 classes is a 52 s
+    round (the "~14 s" this used to say was the host's half-second slices), so
+    up to a minute of things where they are not.
+
+    Two changes. The guest goes round the whole list fast - one class a tick,
+    a tenth of a second apart, never two at once (the hitch note at
+    CLASSES_PER_SWEEP) - whenever things are likely to have just arrived: it
+    joined, a new day began (dayend.lua), the host says it has just patched
+    some (the "rep" hint, below), or a class it looked at had a different
+    number of actors than last time or had any to fix. And the normal round
+    is 1 s a class, not 2. Each fix says which class and the copy's Role, so
+    the next log tells whether the host's fix is not reaching the guest or the
+    actor has no counterpart on the host.
+]]
+local GUEST_SLICE_EVERY = 1.0     -- seconds per slice: one class each, the list in ~26 s
+local BURST_EVERY = 0.1           -- seconds per slice during a burst: the list in ~3 s
+local guestBurst = 0              -- slices left at the fast pace
+local guestCounts = {}            -- class -> how many it had when last looked at
+local guestByClass = {}           -- class -> fixed this burst (for the log)
+local guestBurstWhy = nil
+local guestAutoNext = 0           -- a burst a slice asked for: not again before this
+local AUTO_GAP = 10.0             -- s: customers come and go all day; their counts must not keep it fast
 
 --- The position the host last sent was stored on the actor even while the
 --- flag was off: apply it now. Not while attached (the attachment decides),
 --- and not if nothing was ever received - all zeros is the world origin.
+--- Except a hidden one: a tape out for rent waits hidden at the world's
+--- origin on the host (mirror.lua), and leaving its copy where the shelf
+--- had it is a ghost.
 local function applyLastMovement(actor)
     local rm = UE.TryGet(actor, "ReplicatedMovement")
     local loc = rm and UE.vec(UE.field(rm, "Location"))
-    if not loc or (loc.X == 0 and loc.Y == 0 and loc.Z == 0) then return end
+    if not loc then return end
+    if loc.X == 0 and loc.Y == 0 and loc.Z == 0 and UE.TryGet(actor, "bHidden") ~= true then return end
     local parent = nil
     pcall(function() parent = actor:GetAttachParentActor() end)
     if UE.valid(parent) then return end
@@ -594,34 +631,141 @@ end
 
 function Replication._resetGuestState()
     guestCursor, guestNextSlice, guestFixed = 1, 0, 0
+    guestBurst, guestCounts, guestByClass, guestBurstWhy, guestAutoNext = 0, {}, {}, nil, 0
+end
+
+--- Guest: go round every class fast, starting now (`why` for the log).
+function Replication.guestBurst(why)
+    if not cfg then return end
+    if guestBurst <= 0 then guestByClass = {} end
+    guestBurst = #cfg.ReplicatedClasses
+    guestBurstWhy = why or guestBurstWhy
+    guestNextSlice = 0
 end
 
 function Replication.patchGuestMovement()
     if not cfg or not active or not UE.IsClient() then return 0 end
     local t = os.clock()
     if t < guestNextSlice then return 0 end
-    guestNextSlice = t + GUEST_SLICE_EVERY
+    -- Just joined (nothing looked at yet): everything arrived at once.
+    if guestBurst <= 0 and next(guestCounts) == nil then Replication.guestBurst("joined") end
+    local bursting = guestBurst > 0
+    guestNextSlice = t + (bursting and BURST_EVERY or GUEST_SLICE_EVERY)
 
     local classes = cfg.ReplicatedClasses
     local fixed = 0
     if guestCursor > #classes then guestCursor = 1 end
-    for _ = 1, math.min(CLASSES_PER_SWEEP, #classes) do
-        local want = classes[guestCursor]
-        guestCursor = guestCursor % #classes + 1
-        for _, actor in ipairs(want and instancesOf(want) or {}) do
-            if UE.TryGet(actor, "bReplicateMovement") == false and UE.alive(actor) then
-                UE.TrySet(actor, "bReplicateMovement", true)
-                applyLastMovement(actor)
-                fixed = fixed + 1
-            end
+    local want = classes[guestCursor]
+    guestCursor = guestCursor % #classes + 1
+    local list = want and instancesOf(want) or {}
+    local role = nil
+    for _, actor in ipairs(list) do
+        if UE.TryGet(actor, "bReplicateMovement") == false and UE.alive(actor) then
+            UE.TrySet(actor, "bReplicateMovement", true)
+            applyLastMovement(actor)
+            fixed = fixed + 1
+            role = role or UE.TryGet(actor, "Role")
         end
     end
+    local changed = want and guestCounts[want] ~= nil and guestCounts[want] ~= #list
+    if want then guestCounts[want] = #list end
+    if bursting then guestBurst = guestBurst - 1 end
     if fixed > 0 then
         guestFixed = guestFixed + fixed
-        Log.info("guest: %d actor(s) were ignoring the host's movement updates " ..
-                 "and now apply them (%d this session)", fixed, guestFixed)
+        guestByClass[want] = (guestByClass[want] or 0) + fixed
+        Log.info("guest: %d actor(s) of %s (Role %s) were ignoring the host's movement updates " ..
+                 "and now apply them (%d this session)%s", fixed, tostring(want), tostring(role), guestFixed,
+                 bursting and (" - fast pass: " .. tostring(guestBurstWhy)) or "")
+    end
+    -- What this class had changed: others may have too. Round them all now.
+    if not bursting and (fixed > 0 or changed) and t >= guestAutoNext then
+        guestAutoNext = t + AUTO_GAP
+        Replication.guestBurst(fixed > 0 and ("found " .. tostring(want)) or ("count of " .. tostring(want)))
+    end
+    if bursting and guestBurst <= 0 and next(guestByClass) then
+        local parts = {}
+        for c, n in pairs(guestByClass) do parts[#parts + 1] = ("%s %d"):format(c, n) end
+        table.sort(parts)
+        Log.info("guest: fast pass (%s) done - fixed %s", tostring(guestBurstWhy), table.concat(parts, ", "))
+        guestByClass, guestBurstWhy = {}, nil
     end
     return fixed
+end
+
+--[[
+    HOST: THE SAME, AT THE SOURCE. A thing the game spawns with bReplicates
+    (its Blueprint's) but not bReplicateMovement goes to the guests at once,
+    flag off, and stays put on their screens until this host's round of
+    half-second slices reaches its class (~13 s) and SetReplicateMovement
+    sends the flag. A new day respawns a store's worth. So on a new day
+    (dayend.lua) and when a slice patched anything, the host goes round fast
+    too, and tells the guests ("rep") to look now.
+]]
+local hostBurst, hostNextBurst = 0, 0
+local hostByClass, hostBurstWhy = {}, nil
+local hintNext = 0
+local hostAutoNext = 0
+
+function Replication.hostBurst(why)
+    if not cfg or not active or not UE.IsServer() then return end
+    if hostBurst <= 0 then hostByClass = {} end
+    hostBurst = #cfg.ReplicatedClasses + 6        -- big classes take a few calls
+    hostBurstWhy = why or hostBurstWhy
+    hostNextBurst = 0
+end
+
+local function hint(now)
+    if now < hintNext then return end
+    hintNext = now + 2.0
+    pcall(function() require("rpcchan").broadcast("rep", { w = "patched" }) end)
+end
+
+--- Host, from main.lua's tick: the fast round, while one is on.
+function Replication.tickHost(now)
+    if hostBurst <= 0 or not active or not UE.IsServer() then return end
+    if now < hostNextBurst then return end
+    hostNextBurst = now + BURST_EVERY
+    hostBurst = hostBurst - 1
+    Replication.sweep()
+    if hostBurst <= 0 and next(hostByClass) then
+        local parts = {}
+        for c, n in pairs(hostByClass) do parts[#parts + 1] = ("%s %d"):format(c, n) end
+        table.sort(parts)
+        Log.info("replication: fast pass (%s) patched %s", tostring(hostBurstWhy), table.concat(parts, ", "))
+        hostByClass, hostBurstWhy = {}, nil
+    end
+end
+
+function Replication._hostPatched(want, n)
+    hostByClass[want] = (hostByClass[want] or 0) + n
+    hint(os.clock())
+    local now = os.clock()
+    if hostBurst <= 0 and now >= hostAutoNext then
+        hostAutoNext = now + AUTO_GAP
+        Replication.hostBurst("patched " .. tostring(want))
+    end
+end
+
+function Replication._resetHostState()
+    hostBurst, hostNextBurst, hostByClass, hostBurstWhy, hintNext, hostAutoNext = 0, 0, {}, nil, 0, 0
+end
+
+--- Both: a new day began (dayend.lua) - a store's worth was just spawned.
+function Replication.newDay()
+    if UE.IsServer() then Replication.hostBurst("new day") else Replication.guestBurst("new day") end
+end
+
+function Replication.initHints()
+    pcall(function()
+        require("rpcchan").on("rep", function()
+            -- A customer walking in is patched too: at most one burst in AUTO_GAP from these.
+            local now = os.clock()
+            if UE.IsClient() and guestBurst <= 0 and now >= guestAutoNext then
+                guestAutoNext = now + AUTO_GAP
+                Replication.guestBurst("host patched")
+            end
+        end)
+    end)
 end
 
 --- One actor the sweep never lists, made to replicate now: a module that
@@ -644,13 +788,16 @@ function Replication.sweepAll()
     -- Whole classes here, from the first: completeness is the point.
     local chunk = SWEEP_CHUNK
     SWEEP_CHUNK, sweepCursor, sweepOffset = math.huge, 1, 0
+    sweepingAll = true
     local ok, err = pcall(function()
         for _ = 1, math.ceil(#cfg.ReplicatedClasses / CLASSES_PER_SWEEP) do
             total = total + Replication.sweep()
         end
     end)
-    SWEEP_CHUNK = chunk
+    SWEEP_CHUNK, sweepingAll = chunk, false
     if not ok then error(err, 0) end
+    -- What it patched went out flag and all; guests look now (the "rep" hint).
+    if total > 0 then hint(os.clock()) end
     -- Says "newly", because it does not on the second call and that has now
     -- twice been read as a failure. sweepAll runs once when the session starts
     -- and again when a player joins; by the second run every actor already

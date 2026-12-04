@@ -241,6 +241,8 @@ function DayEnd.tickHost(now)
         -- then once more with the banner's words when the host's appears.
         wasUp, lastSig = false, nil
         Chan.broadcast("day", { s = "0" })
+        -- A store's worth was just spawned: the movement flags, now (replication.lua).
+        pcall(function() require("replication").newDay() end)
         bannerUntil = now + BANNER_WAIT
         morningUntil = now + MORNING_WAIT
         return
@@ -429,6 +431,7 @@ local function onDay(fields)
         showSummary(fields)
     elseif fields.s == "0" then
         closeSummary()
+        if not fields.nd then pcall(function() require("replication").newDay() end) end
         if fields.nd and sawSummary then
             sawSummary = false
             showBanner(fields.nd, fields.ns)

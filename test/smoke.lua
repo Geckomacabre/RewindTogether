@@ -2819,6 +2819,54 @@ check("a guest turns the flag on where it is off",
       and inHand.bReplicateMovement, ("%d fixed"):format(fixedNow))
 check("and applies the position it dropped - only where one was sent and nothing holds it",
       #onRep == 1 and onRep[1] == stale, ("%d re-applied"):format(#onRep))
+-- REPORTED (live, 3-4 Dec 2026, 1.9.6, the friend's guest log): "21 actor(s)
+-- were ignoring the host's movement updates" a minute after the day start,
+-- 22 a minute later - one class every 2 s, a 52 s round, each thing a ghost
+-- until its class came round. Now a new day, a join, the host's hint or a
+-- class whose count changed sends the guest round every class fast, and each
+-- fix names its class and Role.
+do
+    Rep._resetGuestState()
+    UE.endFrame() UE.beginFrame()
+    Rep.patchGuestMovement()                          -- joined: the first look
+    local late = guestTape({ X = 300, Y = 10, Z = 90 })
+    late.Role = 1
+    Rep.newDay()
+    UE.endFrame() UE.beginFrame()
+    local n = Rep.patchGuestMovement()
+    local said, line = logHas("of Cartridge_Base (Role 1) were ignoring")
+    check("a new day sends the guest round at once, and the fix names the class and the copy's Role",
+          n == 1 and late.bReplicateMovement == true and said and line:find("fast pass: new day", 1, true) ~= nil,
+          tostring(n) .. " " .. tostring(line))
+    local rented = guestTape({ X = 0, Y = 0, Z = 0 })
+    rented.bHidden = true
+    local before = #onRep
+    Rep.guestBurst("test")
+    UE.endFrame() UE.beginFrame()
+    Rep.patchGuestMovement()
+    check("a tape the host rented out (hidden at the origin) takes the host's place too, not the shelf's",
+          rented.bReplicateMovement == true and #onRep == before + 1 and onRep[#onRep] == rented,
+          tostring(#onRep - before))
+    -- The host: what a slice patched sends the guests the "rep" hint.
+    local Chan3 = require("rpcchan")
+    local bWas, sent = Chan3.broadcast, {}
+    Chan3.broadcast = function(t, f) sent[#sent + 1] = t return 1 end
+    H.theWorld.NetDriver.ServerConnection = nil
+    local hostTape = tape({ bReplicates = true, bReplicateMovement = false,
+        GetLocalRole = function() return 3 end,
+        SetReplicates = function(self, v) self.bReplicates = v end,
+        SetReplicateMovement = function(self, v) self.bReplicateMovement = v end,
+        FlushNetDormancy = function() end })
+    Rep._resetHostState()
+    UE.endFrame() UE.beginFrame()
+    Rep.sweep()
+    local hinted = false
+    for _, t in ipairs(sent) do if t == "rep" then hinted = true end end
+    check("the host tells the guests to look now when it has just patched something",
+          hostTape.bReplicateMovement == true and hinted, table.concat(sent, ","))
+    Chan3.broadcast = bWas
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+end
 H.theWorld.NetDriver.ServerConnection = nil
 
 -- Put everything back the way the earlier sections expect it.

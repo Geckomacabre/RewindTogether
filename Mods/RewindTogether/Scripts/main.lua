@@ -567,6 +567,7 @@ local function tick()
         lastSweep = now
         phase("Replication.sweep") Replication.sweep()
     end
+    phase("Replication.tickHost") Replication.tickHost(now)
 
     if (now - lastRosterPoll) > ROSTER_INTERVAL then
         lastRosterPoll = now
@@ -679,6 +680,7 @@ local function start()
     Net.init(Config)
     SteamJoin.init(Config)
     Replication.init(Config)
+    Replication.initHints()
     Players.init(Config)
     Spawn.init(Config)
     Bodies.init(Config)
