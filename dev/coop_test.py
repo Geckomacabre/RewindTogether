@@ -131,7 +131,7 @@ def host_only(launch=True):
     # No mouse: load save slot 1 the way the game's own menu does it (decompiled
     # UX_Boot_StartOption: GameInstance."Save Slot" = "Player_Save<N>", then
     # OpenLevel L_Player_Store_01). The user can keep using the PC meanwhile.
-    print(ask("A", 'lua local UE=require("ue"); local gi=UE.GetGameInstance(); gi["Save Slot"]="Player_Save1"; '
+    print(ask("A", 'lua local UE=require("ue"); local gi=UE.GetGameInstance(); gi["Save Slot"]="Player_Save%s"; ' % os.environ.get("RT_SAVE_SLOT", "1") +
                    'UE.GetGameplayStatics():OpenLevel(UE.GetWorld(), FName("L_Player_Store_01"), true, ""); return "loading"'))
     wait(lambda: "Core_Gamemode_C" in ask("A", 'lua return require("ue").ClassNameOf(require("ue").GetGameMode())'),
          120, "the host's store to load")
