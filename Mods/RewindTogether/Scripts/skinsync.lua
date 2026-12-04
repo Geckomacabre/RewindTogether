@@ -57,6 +57,8 @@ local Log  = require("log")
 local UE   = require("ue")
 local Chan = require("rpcchan")
 
+local Budget = require("budget")
+
 local SkinSync = {}
 
 -- Every AC_MeshSkin owner in a store derives from one of these (header dump):
@@ -177,11 +179,15 @@ end
 
 local finishMeshChoices
 local sendTitles, tickTitles      -- shelf titles, defined further down
+local newScanJob, finishScan      -- the host's scan over frames, defined further down
+local scanJob = nil
+local SCAN_US = 1000
 
 function SkinSync.tickHost(now)
     if not UE.IsServer() then return end
     finishMeshChoices()
     hookChanges(now)
+    if scanJob then return SkinSync._scanStep() end
     if now - lastPoll < POLL_EVERY then return end
     lastPoll = now
 
@@ -197,21 +203,23 @@ function SkinSync.tickHost(now)
     dirty = false
     stats.scans = (stats.scans or 0) + 1
     lastGuests = guests
-
-    local current, entries = {}, {}
-    for _, o in ipairs(owners()) do
-        local m = UE.TryGet(o.comp, "Current Mesh Use")
-        local s = UE.TryGet(o.comp, "Current Skin Use")
-        if type(m) == "number" and type(s) == "number" then
-            local key, val = keyOf(o.cls, o.loc), ("%d;%d"):format(m, s)
-            current[key] = val
-            if full or lastSent[key] ~= val then entries[#entries + 1] = key .. ";" .. val end
-        end
-    end
     if full then lastFull = now end
-    lastSent = current
-    if #entries > 0 then stats.sent = stats.sent + send("skins", entries) end
-    sendTitles(full)
+    -- MEASURED (live, 4 Dec 2026, rt.prof on the host): the full scan - every
+    -- wall, shelf and decoration's skin, every title, sign and poster - took
+    -- up to 17.9 ms of one frame. It is a job over frames now (budget.lua),
+    -- a frame's share at a time; what is sent is the same.
+    scanJob = newScanJob(full)
+    return SkinSync._scanStep()
+end
+
+--- Host: the scan's next share (from tickHost, every call while one is on).
+function SkinSync._scanStep()
+    if not scanJob then return end
+    if Budget.steps(scanJob, Budget.over(SCAN_US)) then
+        local job = scanJob
+        scanJob = nil
+        finishScan(job)
+    end
 end
 
 --------------------------------------------------------------------------
@@ -498,6 +506,64 @@ function sendTitles(full)
     if #entries > 0 then stats.titlesSent = stats.titlesSent + send("posters", entries) end
 end
 
+--- The host's scan as steps: each class's owners, then the titles, signs
+--- and posters, a few actors a call (Budget.each), then the sends.
+function newScanJob(full)
+    local job = Budget.job()
+    job.full, job.current, job.entries = full, {}, {}
+    job.cur, job.ent = { titles = {}, signs = {}, posters = {} }, { titles = {}, signs = {}, posters = {} }
+    for _, base in ipairs(OWNERS) do
+        Budget.add(job, function(j)
+            return Budget.each(j, "o" .. base, UE.findAll(base) or {}, function(a)
+                if not UE.alive(a) then return end
+                local comp = UE.TryGet(a, "AC_MeshSkin")
+                local loc = nil
+                pcall(function() loc = UE.vec(a:K2_GetActorLocation()) end)
+                if not (UE.valid(comp) and loc and loc.Z > HIDDEN_BELOW) then return end
+                local m = UE.TryGet(comp, "Current Mesh Use")
+                local sk = UE.TryGet(comp, "Current Skin Use")
+                if type(m) == "number" and type(sk) == "number" then
+                    local key, val = keyOf(UE.ClassNameOf(a), loc), ("%d;%d"):format(m, sk)
+                    j.current[key] = val
+                    if j.full or lastSent[key] ~= val then j.entries[#j.entries + 1] = key .. ";" .. val end
+                end
+            end)
+        end)
+    end
+    local function places(cls, stateOf, slot, last)
+        Budget.add(job, function(j)
+            return Budget.each(j, "p" .. cls, UE.findAll(cls) or {}, function(a)
+                if not UE.alive(a) then return end
+                local loc, rot = nil, nil
+                pcall(function()
+                    loc = UE.vec(a:K2_GetActorLocation())
+                    rot = UE.rot(a:K2_GetActorRotation())
+                end)
+                if not (loc and loc.Z > HIDDEN_BELOW) then return end
+                local val = stateOf(a)
+                if val then
+                    local key = placeKey({ loc = loc, yaw = rot and rot.Yaw or 0 })
+                    j.cur[slot][key] = val
+                    if j.full or last()[key] ~= val then j.ent[slot][#j.ent[slot] + 1] = key .. ";" .. val end
+                end
+            end)
+        end)
+    end
+    places(TITLE, titleState, "titles", function() return lastTitles end)
+    places(SIGN, signState, "signs", function() return lastSigns end)
+    places(POSTER, posterState, "posters", function() return lastPosters end)
+    return job
+end
+
+function finishScan(job)
+    lastSent = job.current
+    if #job.entries > 0 then stats.sent = stats.sent + send("skins", job.entries) end
+    lastTitles, lastSigns, lastPosters = job.cur.titles, job.cur.signs, job.cur.posters
+    for _, k in ipairs({ "titles", "signs", "posters" }) do
+        if #job.ent[k] > 0 then stats.titlesSent = stats.titlesSent + send(k, job.ent[k]) end
+    end
+end
+
 -- Guest -------------------------------------------------------------------
 
 local want = { [TITLE] = {}, [SIGN] = {}, [POSTER] = {} }   -- class -> place -> { x, y, z, yaw, val, since }
@@ -648,6 +714,7 @@ function SkinSync.stats() return stats end
 
 --- Back to single player, or a new session: nothing applied here still holds.
 function SkinSync.reset()
+    scanJob = nil
     lastSent, lastPoll, lastFull, lastGuests = {}, 0, -1e9, 0
     pending, applied, nextResolve = {}, {}, 0
     skinAfterMesh = {}

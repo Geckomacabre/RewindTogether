@@ -22,6 +22,7 @@
 ]]
 
 local Log    = require("log")
+local Budget = require("budget")
 local UE     = require("ue")
 local Safety = require("safety")
 local Chan   = require("rpcchan")
@@ -137,10 +138,24 @@ local function meshOf(a)
     return UE.TryGet(a, "MovingBox Mesh")
 end
 
+local boxCursor = 0               -- where the last look stopped (budget.lua)
+local BOXES_US = 1000
+
 local function watchBoxes(now)
-    if now < nextBoxes then return end
-    nextBoxes = now + BOXES_EVERY
-    for _, a in ipairs(UE.findAll(BOX_CLASS) or {}) do
+    -- Between a round's frames, the next share of it; a new round each second.
+    if boxCursor == 0 then
+        if now < nextBoxes then return end
+        nextBoxes = now + BOXES_EVERY
+    end
+    local list = UE.findAll(BOX_CLASS) or {}
+    local over = Budget.over(BOXES_US)
+    local i = boxCursor + 1
+    local first = i
+    boxCursor = 0
+    while i <= #list do
+        local a = list[i]
+        if i > first and over() then boxCursor = i - 1 break end
+        i = i + 1
         if UE.alive(a) and UE.TryGet(a, "bHidden") ~= true then
             local mesh = UE.TryGet(a, "MovingBox Mesh")
             if UE.valid(mesh) and loose(mesh) then
@@ -419,7 +434,7 @@ function Thrown.report()
 end
 
 function Thrown.reset()
-    falling, count, nextFollow, nextBoxes = {}, 0, 0, 0
+    falling, count, nextFollow, nextBoxes, boxCursor = {}, 0, 0, 0, 0
     looseDirty = false
     lz = { sentAt = 0, every = 0, scanAt = 0, lastN = 0, seq = 0,
            parts = {}, enabled = {}, sig = nil, appliedAt = -1e9 }

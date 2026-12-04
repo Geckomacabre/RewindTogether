@@ -28,6 +28,7 @@
 
 local Log = require("log")
 local UE  = require("ue")
+local Budget = require("budget")
 
 local Reconcile = {}
 
@@ -35,6 +36,7 @@ local CLASS      = "PickupActor_C"
 local SLICE      = 40        -- things per look
 local EVERY      = 0.5       -- s between looks: ~500 things in ~6 s
 local FAR        = 60.0      -- cm from the host's place
+local LOOK_US    = 1000      -- a look's share of the frame
 -- Not these: money is tillmoney.lua's (a guest's own bills stand in for the
 -- host's until they arrive), the return desk's tape case is mirror.lua's.
 local EXEMPT     = { videotape_FullDetail_C = true }
@@ -149,8 +151,16 @@ function Reconcile.tickGuest(now)
     local list = UE.findAll(CLASS) or {}
     if cursor > #list then cursor = 1 end
     local last = math.min(#list, cursor + SLICE - 1)
-    for i = cursor, last do look(list[i], now) end
-    cursor = last + 1
+    -- And never more than a share of the frame (budget.lua): what is left
+    -- of the slice is the next look's.
+    local over = Budget.over(LOOK_US)
+    local i = cursor
+    while i <= last do
+        look(list[i], now)
+        i = i + 1
+        if over() then break end
+    end
+    cursor = i
     stats.looks = stats.looks + 1
 end
 

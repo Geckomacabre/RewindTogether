@@ -26,6 +26,7 @@ local Log    = require("log")
 local UE     = require("ue")
 local Chan   = require("rpcchan")
 local Safety = require("safety")
+local Budget = require("budget")
 
 local World = {}
 
@@ -114,12 +115,9 @@ function World.font(name)
     return UE.valid(f) and f or nil
 end
 
-local function collect()
-    local out = {}
-
+local function collectSign(out)
     local sign = UE.findFirst("StoreName_C")
     if UE.alive(sign) then World.signFields(sign, out) end
-
     local unlocked = {}
     for _, e in ipairs(UE.findAll("StoreExpansion_C") or {}) do
         if UE.alive(e) and UE.TryGet(e, "Unlocked") == true then
@@ -129,21 +127,20 @@ local function collect()
     end
     table.sort(unlocked)
     out.x = table.concat(unlocked, ";")
+end
 
-    -- Machines the host has bought: see applyMachines.
-    local bought = {}
-    for _, cls in ipairs(BUYABLE) do
-        for _, m in ipairs(UE.findAll(cls) or {}) do
-            if UE.alive(m) and UE.TryGet(m, "Bought") == true then
-                local n = nameOf(m)
-                if n then bought[#bought + 1] = n end
-            end
+--- Machines the host has bought (see applyMachines), one class.
+local function collectBought(cls, bought)
+    for _, m in ipairs(UE.findAll(cls) or {}) do
+        if UE.alive(m) and UE.TryGet(m, "Bought") == true then
+            local n = nameOf(m)
+            if n then bought[#bought + 1] = n end
         end
     end
-    table.sort(bought)
-    out.mb = table.concat(bought, ";")
+end
 
-    -- The season sub-level (snow, bare trees, decorations) - see applySeason.
+--- The season sub-level (snow, bare trees, decorations) - see applySeason.
+local function collectSeason(out)
     local weather = UE.findFirst("WeatherSystem_C")
     if UE.alive(weather) then
         pcall(function()
@@ -151,6 +148,15 @@ local function collect()
             if lv and lv:IsValid() then out.l = lv.PackageNameToLoad:ToString() end
         end)
     end
+end
+
+local function collect()
+    local out, bought = {}, {}
+    collectSign(out)
+    for _, cls in ipairs(BUYABLE) do collectBought(cls, bought) end
+    table.sort(bought)
+    out.mb = table.concat(bought, ";")
+    collectSeason(out)
     return out
 end
 
@@ -222,9 +228,8 @@ local function srgbToLinear(byte)
     return ((c + 0.055) / 1.055) ^ 2.4
 end
 
---- Host: read everything the weather produced.
-local function collectSky()
-    local out = {}
+--- Host: the material collection's values.
+local function skyParams(out)
     local world, lib = UE.GetWorld(), kml()
     local mpc = StaticFindObject(MPC_PATH)
     if UE.valid(world) and UE.valid(lib) and UE.valid(mpc) then
@@ -242,15 +247,10 @@ local function collectSky()
         end
         out.p = table.concat(parts, ";")
     end
+end
 
-    local weather = UE.findFirst("WeatherSystem_C")
-    if not UE.alive(weather) then return out end
-
-    -- The time of day, as the weather names it (morning, day, evening, night).
-    local dt = tonumber(UE.TryGet(weather, "DayTime"))
-    if dt then out.dt = tostring(math.floor(dt)) end
-
-    -- Every light the weather adjusts, by full path + component name.
+--- Every actor whose lights the weather adjusts.
+local function skyActors(weather)
     local actors = {}
     for _, k in ipairs({ "ref Directional", "ref Sky Light" }) do
         local a = UE.TryGet(weather, k)
@@ -269,22 +269,27 @@ local function collectSky()
             end
         end)
     end
-    local lights, cls = {}, lightBaseClass()
-    for _, a in ipairs(actors) do
-        local path = objectPath(a)
-        if path then
-            for _, c in ipairs(componentsOf(a, cls)) do
-                local name = c:GetFName():ToString()
-                local i = UE.TryGet(c, "Intensity")
-                local col = colorBytes(UE.TryGet(c, "LightColor"))
-                if type(i) == "number" and col then
-                    lights[#lights + 1] = ("%s#%s=%.4f,%s"):format(path, name, i, col)
-                end
-            end
+    return actors
+end
+
+--- One actor's lights, by full path + component name.
+local function skyLightsOf(a, lights)
+    local path = objectPath(a)
+    if not path then return end
+    for _, c in ipairs(componentsOf(a, lightBaseClass())) do
+        local name = c:GetFName():ToString()
+        local i = UE.TryGet(c, "Intensity")
+        local col = colorBytes(UE.TryGet(c, "LightColor"))
+        if type(i) == "number" and col then
+            lights[#lights + 1] = ("%s#%s=%.4f,%s"):format(path, name, i, col)
         end
     end
-    out.g = table.concat(lights, ";")
+end
 
+--- The time of day, the sun's angle, the fog.
+local function skyRest(weather, out)
+    local dt = tonumber(UE.TryGet(weather, "DayTime"))
+    if dt then out.dt = tostring(math.floor(dt)) end
     local sun = UE.TryGet(weather, "ref Directional")
     if UE.valid(sun) then
         pcall(function()
@@ -301,8 +306,21 @@ local function collectSky()
                 UE.field(lum, "G") or 0, UE.field(lum, "B") or 0)
         end)
     end
+end
+
+--- Host: read everything the weather produced (all at once: the tests).
+local function collectSky()
+    local out = {}
+    skyParams(out)
+    local weather = UE.findFirst("WeatherSystem_C")
+    if not UE.alive(weather) then return out end
+    local lights = {}
+    for _, a in ipairs(skyActors(weather)) do skyLightsOf(a, lights) end
+    out.g = table.concat(lights, ";")
+    skyRest(weather, out)
     return out
 end
+World._collectSky = collectSky
 
 local skyApplied = {}
 
@@ -414,28 +432,97 @@ local function applySky(fields)
     end
 end
 
-function World.tickHost(now)
-    if not UE.IsServer() or not Chan.isReady() then return end
-    if now - lastSky >= SKY_EVERY then
-        lastSky = now
-        local sky = collectSky()
-        if next(sky) then Chan.broadcast("sky", sky) end
-    end
-    if now - lastPush < PUSH_EVERY then return end
-    lastPush = now
+--[[
+    MEASURED (live, 4 Dec 2026, rt.prof on the host): this took up to 13.6 ms
+    of one frame, 4 ms or more 38 times in 78 s - the sky (every light the
+    weather adjusts, each actor's light components) and the store's look
+    (eight classes of machines listed, every expansion) read in one call,
+    often in the same one. Both are jobs of small steps now (budget.lua),
+    a frame's share at a time, and the two never start in the same call. What
+    is sent is the same, a few frames later.
+]]
+local skyJob, worldJob = nil, nil
+local WORLD_US = 1000
 
-    local state = collect()
+local function newSkyJob()
+    local job = Budget.job()
+    Budget.add(job, function(j) skyParams(j.acc) end)
+    Budget.add(job, function(j)
+        local weather = UE.findFirst("WeatherSystem_C")
+        if not UE.alive(weather) then j.noWeather = true return end
+        j.lights = {}
+        -- One step per actor, each finding the weather and its list again.
+        for k = 1, #skyActors(weather) do
+            Budget.add(j, function(jj)
+                local w = UE.findFirst("WeatherSystem_C")
+                local a = UE.alive(w) and skyActors(w)[k] or nil
+                if a then skyLightsOf(a, jj.lights) end
+            end)
+        end
+        Budget.add(j, function(jj)
+            local w = UE.findFirst("WeatherSystem_C")
+            jj.acc.g = table.concat(jj.lights, ";")
+            if UE.alive(w) then skyRest(w, jj.acc) end
+        end)
+    end)
+    return job
+end
+
+local function newWorldJob()
+    local job = Budget.job()
+    job.bought = {}
+    Budget.add(job, function(j) collectSign(j.acc) end)
+    for _, cls in ipairs(BUYABLE) do
+        Budget.add(job, function(j) collectBought(cls, j.bought) end)
+    end
+    Budget.add(job, function(j)
+        table.sort(j.bought)
+        j.acc.mb = table.concat(j.bought, ";")
+        collectSeason(j.acc)
+    end)
+    return job
+end
+
+local function sendWorld(state)
     -- Re-sent every few seconds even when unchanged: a guest who joined a
     -- second ago, or whose own GameMode has just reset the store, needs it.
     Chan.broadcast("world", state)
-
-    local key = (state.n or "") .. "|" .. state.x .. "|" .. state.mb
+    local key = (state.n or "") .. "|" .. (state.x or "") .. "|" .. (state.mb or "")
     if key ~= lastSent then
         lastSent = key
-        local count = select(2, state.x:gsub("[^;]+", ""))
-        local machines = select(2, state.mb:gsub("[^;]+", ""))
+        local count = select(2, (state.x or ""):gsub("[^;]+", ""))
+        local machines = select(2, (state.mb or ""):gsub("[^;]+", ""))
         Log.info("store look: sign \"%s\", %d expansion(s) and %d machine(s) bought - mirrored to guests",
                  tostring(state.n), count, machines)
+    end
+end
+
+function World.tickHost(now)
+    if not UE.IsServer() or not Chan.isReady() then skyJob, worldJob = nil, nil return end
+    local over = Budget.over(WORLD_US)
+    if skyJob then
+        if Budget.steps(skyJob, over) then
+            if next(skyJob.acc) then Chan.broadcast("sky", skyJob.acc) end
+            skyJob = nil
+        end
+        return
+    end
+    if worldJob then
+        if Budget.steps(worldJob, over) then
+            sendWorld(worldJob.acc)
+            worldJob = nil
+        end
+        return
+    end
+    if now - lastSky >= SKY_EVERY then
+        lastSky = now
+        skyJob = newSkyJob()
+        return World.tickHost(now)
+    end
+    if now - lastPush >= PUSH_EVERY then
+        lastPush = now
+        worldJob = newWorldJob()
+        return World.tickHost(now)
     end
 end
 
@@ -738,6 +825,7 @@ function World.reset()
     seasonTried = {}
     skyApplied, lastSky = {}, 0
     tvNext, playersStarted = 0, {}
+    skyJob, worldJob = nil, nil
 end
 
 function World.init()

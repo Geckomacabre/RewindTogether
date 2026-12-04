@@ -7,6 +7,9 @@ package.path = SCRIPTS .. "/?.lua;" .. package.path
 
 local H = require("harness")
 local print = H.realprint      -- the mod captures the global one
+-- A frame's share (budget.lua) never runs out here unless a case sets its own
+-- clock: the fake engine is slow, and the checks must not hang on CPU speed.
+require("budget").setClock(function() return 0 end)
 
 local failures = {}
 local function check(name, ok, detail)
@@ -810,7 +813,7 @@ local mach = {}      -- one local: this chunk is near Lua's 200-local limit
 mach.hostPopcorn = H.spawn("PopcornMachine_C", { Bought = true, Unlocked = true })
 mach.hostCandy = H.spawn("CottonCandyMachine_C", { Bought = false, Unlocked = false })
 UE.beginFrame()
-World.tickHost(2000.0)
+for _ = 1, 20 do World.tickHost(2000.0) end      -- the sky and the store look are jobs over frames now (budget.lua)
 local worldWire = sentStrings[#sentStrings] or ""
 check("the host sends its sign and bought expansions",
       worldWire:find("VIDEO KING", 1, true) ~= nil
@@ -10279,6 +10282,194 @@ check("put back on the floor where the host has it, and no longer \"Currently in
       ("ok %s, detached %s, in hand %s"):format(tostring(ok), tostring(tape.detached), tostring(tape["Currently in Hand"])))
 check("... and its physics flag is the game's own (not written)", tape["Simulated Physics"] == false)
 end
+
+-- A FRAME'S SHARE (MEASURED, live, 4 Dec 2026, rt.prof on the host: 45 ms a
+-- second of the host's game thread, single passes up to 27 ms - felt as mouse
+-- jitter). The modules that went through a whole list in one call now stop
+-- when their share of the frame (budget.lua, 1 ms) is used and go on next
+-- call. Here every property read costs 20 us on a fake clock, with 100, 300
+-- and 1000 tapes: each call stays near 1 ms, and the pass still reaches every
+-- one. "one call, whole" is the same work with the share switched off - what
+-- a call cost before.
+;(function()
+    print("\n-- a frame's share: one call's cost with 100, 300 and 1000 tapes (budget.lua) --")
+    local Budget = require("budget")
+    local Chan = require("rpcchan")
+    local COST = 20                       -- us per property read
+    local work, bounded = 0, true
+    local seen = {}
+    Budget.setClock(function() return bounded and work or 0 end)
+    local was = { TryGet = UE.TryGet, findAll = UE.findAll, IsServer = UE.IsServer, IsClient = UE.IsClient,
+                  pcs = UE.GetAllPlayerControllers, isLocal = UE.IsLocalController, alive = UE.alive,
+                  valid = UE.valid, broadcast = Chan.broadcast }
+    local lists = {}
+    UE.TryGet = function(o, name, ...)
+        work = work + COST
+        if type(o) == "table" and o.__bench then seen[o] = true end
+        return was.TryGet(o, name, ...)
+    end
+    UE.findAll = function(c) if lists[c] then return lists[c] end return was.findAll(c) end
+    UE.alive = function(o) if type(o) == "table" and o.__bench then return true end return was.alive(o) end
+    UE.valid = function(o) if type(o) == "table" and o.__bench then return true end return was.valid(o) end
+    local guest = { __bench = true }
+    UE.GetAllPlayerControllers = function() return { guest } end
+    UE.IsLocalController = function(pc) return pc ~= guest end
+    local sent = {}
+    Chan.broadcast = function(t, f) sent[#sent + 1] = { t, f } return 1 end
+    local LIMIT = 1000 + 400              -- the share, plus the item it was on when it ran out
+
+    -- Run `call` until `done()`; the dearest call and how many it took.
+    local function run(call, done, max)
+        local worst, calls = 0, 0
+        repeat
+            local t0 = work
+            UE.endFrame() UE.beginFrame()
+            call(calls)
+            calls = calls + 1
+            worst = math.max(worst, work - t0)
+        until done() or calls >= (max or 2000)
+        return worst, calls
+    end
+    local function count(list) local n = 0 for _, a in ipairs(list) do if seen[a] then n = n + 1 end end return n end
+    local function tapes(n, make)
+        local out = {}
+        for i = 1, n do out[i] = make(i) end
+        return out
+    end
+
+    for _, N in ipairs({ 100, 300, 1000 }) do
+        -- The host's sweep over a class of N tapes.
+        local Rep = require("replication")
+        local list = tapes(N, function(i)
+            return { __bench = true, bReplicates = true, bReplicateMovement = true,
+                     GetFullName = function() return "videotape_C /Game/Bench.tape" .. i end }
+        end)
+        lists["BenchTape_C"] = list
+        Rep.init({ ReplicatedClasses = { "BenchTape" }, PropNetUpdateFrequency = 10, PawnNetUpdateFrequency = 30 })
+        Rep.setActive(true)
+        UE.IsServer, UE.IsClient = function() return true end, function() return false end
+        bounded, seen = false, {}
+        local whole = run(function() Rep.sweep() end, function() return true end)
+        bounded, seen = true, {}
+        local worst, calls = run(function() Rep.sweep() end, function() return count(list) == N end)
+        check(("sweep, %d tapes: one call %d us at most (whole: %d us), every tape reached in %d calls"):format(
+                  N, worst, whole, calls),
+              worst <= LIMIT and count(list) == N, ("%d of %d"):format(count(list), N))
+        Rep.setActive(false)
+
+        -- The guest's movement-flag pass over the same class.
+        UE.IsServer, UE.IsClient = function() return false end, function() return true end
+        Rep.setActive(true)
+        Rep._resetGuestState()
+        bounded, seen = false, {}
+        local gWhole = run(function() Rep.patchGuestMovement() end, function() return true end)
+        Rep._resetGuestState()
+        bounded, seen = true, {}
+        local clockWas = os.clock
+        local tick = 1e6
+        os.clock = function() tick = tick + 1 return tick end   -- every call is a new slice
+        local gWorst, gCalls = run(function() Rep.patchGuestMovement() end, function() return count(list) == N end)
+        os.clock = clockWas
+        check(("guest movement pass, %d tapes: one call %d us at most (whole: %d us), all in %d calls"):format(
+                  N, gWorst, gWhole, gCalls),
+              gWorst <= LIMIT and count(list) == N, ("%d of %d"):format(count(list), N))
+        Rep.setActive(false)
+        Rep.init(require("config"))
+        Rep._resetGuestState()
+        lists["BenchTape_C"] = nil
+
+        -- The guest's ghost check over N PickupActors.
+        local R = require("reconcile")
+        R.reset()
+        local things = tapes(N, function(i)
+            local root = H.obj("SceneComponent", { __isActor = false, __bench = true,
+                RelativeLocation = { X = i, Y = 0, Z = 60 } })
+            return H.obj("videotape_C", { __bench = true, RootComponent = root, Role = 1, bHidden = false,
+                bReplicateMovement = true, ReplicatedMovement = { Location = { X = i, Y = 0, Z = 60 } },
+                AttachmentReplication = {} })
+        end)
+        lists["PickupActor_C"] = things
+        local t = 1e5
+        bounded, seen = false, {}
+        local rWhole = run(function() R.tickGuest(t) t = t + 1 end, function() return true end)
+        R.reset()
+        bounded, seen = true, {}
+        local rWorst, rCalls = run(function() R.tickGuest(t) t = t + 1 end, function() return count(things) == N end)
+        check(("ghost check, %d tapes: one look %d us at most (whole slice: %d us), all looked at in %d looks"):format(
+                  N, rWorst, rWhole, rCalls),
+              rWorst <= LIMIT and count(things) == N, ("%d of %d"):format(count(things), N))
+        R.reset()
+        lists["PickupActor_C"] = nil
+
+        -- The host's skin scan: N shelves, every one sent, a share a call.
+        local SkinSync = require("skinsync")
+        SkinSync.reset()
+        UE.IsServer, UE.IsClient = function() return true end, function() return false end
+        local shelves = tapes(N, function(i)
+            return H.obj("Shelve_C", { __bench = true,
+                AC_MeshSkin = H.obj("AC_MeshSkin_C", { __isActor = false, __bench = true,
+                    ["Current Mesh Use"] = i % 4, ["Current Skin Use"] = 1 }),
+                K2_GetActorLocation = function() return { X = i * 10, Y = 0, Z = 0 } end })
+        end)
+        lists["Shelve_C"] = shelves
+        local function skinsSent()
+            local n = 0
+            for _, m in ipairs(sent) do
+                if m[1] == "skins" then for _ in pairs(m[2]) do n = n + 1 end end
+            end
+            return n
+        end
+        local now = 1e4
+        bounded, sent = false, {}
+        local sWhole = run(function() SkinSync.tickHost(now) now = now + 40 end, function() return skinsSent() > 0 end, 3)
+        local wholeSent = skinsSent()
+        SkinSync.reset()
+        bounded, sent = true, {}
+        local first = true
+        local sWorst, sCalls = run(function()
+            SkinSync.tickHost(now)
+            if first then now, first = now + 40, false end      -- due once, then the job's own calls
+        end, function() return skinsSent() > 0 end)
+        check(("skin scan, %d shelves: one call %d us at most (whole: %d us), all %d sent after %d calls"):format(
+                  N, sWorst, sWhole, skinsSent(), sCalls),
+              sWorst <= LIMIT and skinsSent() == N and wholeSent == N, ("%d / %d of %d"):format(skinsSent(), wholeSent, N))
+        SkinSync.reset()
+        lists["Shelve_C"] = nil
+    end
+
+    -- The channel's inbox: 40 messages of 300 us each, a share a call, in order,
+    -- and one that came in meanwhile after the ones left over.
+    do
+        local got = {}
+        Chan.on("benchmsg", function(f) work = work + 300 got[#got + 1] = f.n end)
+        bounded = false
+        for n = 1, 40 do Chan._queue("benchmsg", { n = n }) end
+        local t0 = work
+        Chan.pump()
+        local pWhole = work - t0
+        bounded, got = true, {}
+        for n = 1, 40 do Chan._queue("benchmsg", { n = n }) end
+        local pWorst, pCalls, late = 0, 0, false
+        repeat
+            t0 = work
+            Chan.pump()
+            pCalls = pCalls + 1
+            pWorst = math.max(pWorst, work - t0)
+            if not late then Chan._queue("benchmsg", { n = 41 }) late = true end
+        until #got >= 41 or pCalls > 100
+        local inOrder = #got == 41
+        for k = 1, #got do if got[k] ~= k then inOrder = false end end
+        check(("channel, 40 messages: one pump %d us at most (whole: %d us), all in order in %d pumps"):format(
+                  pWorst, pWhole, pCalls),
+              pWorst <= LIMIT and inOrder, table.concat(got, ","))
+        Chan.on("benchmsg", nil)
+    end
+
+    UE.TryGet, UE.findAll, UE.IsServer, UE.IsClient = was.TryGet, was.findAll, was.IsServer, was.IsClient
+    UE.GetAllPlayerControllers, UE.IsLocalController, UE.alive, UE.valid = was.pcs, was.isLocal, was.alive, was.valid
+    Chan.broadcast = was.broadcast
+    Budget.setClock(function() return 0 end)
+end)()
 
 -- --------------------------------------------------------------- verdict --
 

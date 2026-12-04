@@ -79,12 +79,15 @@
 ]]
 
 local Log    = require("log")
+local Budget = require("budget")
 local UE     = require("ue")
 local Chan   = require("rpcchan")
 local Safety = require("safety")
 local Replication = require("replication")
 
 local Npc = {}
+
+local LOOKS_US = 1000           -- the state tick's share of a frame (budget.lua)
 
 local CLASSES = {
     W = "AI_WalkBy_Character_C",
@@ -472,6 +475,11 @@ function Npc.tickHost(now)
     flushSpeech(now)
     if now - lastState < STATE_EVERY then return end
     lastState = now
+    -- MEASURED (live, 4 Dec 2026, rt.prof on the host): up to 8.3 ms in one
+    -- call, most of it the looks (every part and colour of a customer). The
+    -- looks stop once the frame's share is used (budget.lua); the ones left
+    -- are still due and go on the next state tick.
+    local over = Budget.over(LOOKS_US)
 
     local entries, due, alive = {}, {}, {}
     Safety.guard(STATE_OP, eachNpc, function(npc, code)
@@ -510,7 +518,8 @@ function Npc.tickHost(now)
             end
     end)
     -- Read in this same tick, so the actors are the ones just checked alive.
-    for _, d in ipairs(due) do
+    for k, d in ipairs(due) do
+        if k > 1 and over() then break end
         if UE.trace then UE.trace("npc look", d.id) end
         local ran, look = Safety.guard(LOOKS_OP, readLook, d.npc, d.id:match("(%d+)$") or d.id, d.code)
         if ran and look then

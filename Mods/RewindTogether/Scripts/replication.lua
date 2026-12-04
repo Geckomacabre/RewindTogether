@@ -35,6 +35,7 @@
 ]]
 
 local Log = require("log")
+local Budget = require("budget")
 local UE  = require("ue")
 
 local Replication = {}
@@ -61,6 +62,8 @@ local childChecked = {}
 -- the test store) goes over a few calls, from where the last one stopped.
 -- The list is fetched again each call (actors are never kept across frames).
 local SWEEP_CHUNK = 120
+local SWEEP_US = 1000         -- a call's share of the frame (budget.lua)
+local GUEST_US = 1000
 local sweepOffset = 0
 local sweepingAll = false     -- sweepAll's own pass: no burst, no hint (it is the full pass)
 
@@ -493,6 +496,11 @@ function Replication.sweep()
     -- flags, see the top of this file. This was the step that crashed when
     -- the tick still ran off the game thread (main.lua); on the game thread,
     -- with UE.alive checked first, an actor from this frame's list is safe.
+    -- MEASURED (live, 4 Dec 2026, rt.prof on the host): a sweep took up to
+    -- 10.8 ms of one frame (a chunk of a big class, plus the next classes).
+    -- A call stops when its share of the frame is used (budget.lua) and the
+    -- next goes on from that actor; sweepAll, the full pass, has no share.
+    local over = sweepingAll and function() return false end or Budget.over(SWEEP_US)
     if sweepCursor > #classes then sweepCursor, sweepOffset = 1, 0 end
     for _ = 1, math.min(CLASSES_PER_SWEEP, #classes) do
         local want = classes[sweepCursor]
@@ -520,12 +528,9 @@ function Replication.sweep()
             local patchedHere = 0
             local first = sweepOffset + 1
             local last = math.min(#list, sweepOffset + SWEEP_CHUNK)
-            if last >= #list then
-                sweepCursor, sweepOffset = sweepCursor % #classes + 1, 0
-            else
-                sweepOffset = last
-            end
+            local stopped = nil
             for i = first, last do
+                if i > first and over() then stopped = i - 1 break end
                 local actor = list[i]
                 -- valid, not alive, for the cheap reads: this frame's list.
                 -- alive (four engine calls) only before anything is written.
@@ -547,8 +552,18 @@ function Replication.sweep()
                     end
                 end
             end
+            -- Where the next call goes on: the next chunk, or here if the
+            -- frame's share ran out first.
+            local upto = stopped or last
+            if upto >= #list then
+                sweepCursor, sweepOffset = sweepCursor % #classes + 1, 0
+            else
+                sweepOffset = upto
+            end
             if patchedHere > 0 and not sweepingAll then Replication._hostPatched(want, patchedHere) end
+            if stopped then break end
         end
+        if over() then break end
     end
 
     if patched > 0 then
@@ -581,6 +596,7 @@ end
     (that is bReplicates, which a guest must never touch - see above).
 ]]
 local guestCursor = 1
+local guestOffset = 0          -- where a big class stopped (budget.lua)
 local guestNextSlice = 0
 local guestFixed = 0
 --[[
@@ -630,7 +646,7 @@ local function applyLastMovement(actor)
 end
 
 function Replication._resetGuestState()
-    guestCursor, guestNextSlice, guestFixed = 1, 0, 0
+    guestCursor, guestNextSlice, guestFixed, guestOffset = 1, 0, 0, 0
     guestBurst, guestCounts, guestByClass, guestBurstWhy, guestAutoNext = 0, {}, {}, nil, 0
 end
 
@@ -654,12 +670,18 @@ function Replication.patchGuestMovement()
 
     local classes = cfg.ReplicatedClasses
     local fixed = 0
-    if guestCursor > #classes then guestCursor = 1 end
+    if guestCursor > #classes then guestCursor, guestOffset = 1, 0 end
     local want = classes[guestCursor]
-    guestCursor = guestCursor % #classes + 1
     local list = want and instancesOf(want) or {}
     local role = nil
-    for _, actor in ipairs(list) do
+    -- A frame's share at a time (budget.lua): a big class goes on from where
+    -- it stopped, a few frames later, before the round moves to the next.
+    local over = Budget.over(GUEST_US)
+    local first = guestOffset + 1
+    local stopped = nil
+    for i = first, #list do
+        if i > first and over() then stopped = i - 1 break end
+        local actor = list[i]
         if UE.TryGet(actor, "bReplicateMovement") == false and UE.alive(actor) then
             UE.TrySet(actor, "bReplicateMovement", true)
             applyLastMovement(actor)
@@ -667,9 +689,17 @@ function Replication.patchGuestMovement()
             role = role or UE.TryGet(actor, "Role")
         end
     end
-    local changed = want and guestCounts[want] ~= nil and guestCounts[want] ~= #list
-    if want then guestCounts[want] = #list end
-    if bursting then guestBurst = guestBurst - 1 end
+    if stopped then
+        guestOffset = stopped
+        guestNextSlice = t        -- the rest of this class next frame
+    else
+        guestOffset = 0
+        guestCursor = guestCursor % #classes + 1
+    end
+    -- The count is a whole class's: compared on the class's first share.
+    local changed = first == 1 and want and guestCounts[want] ~= nil and guestCounts[want] ~= #list
+    if want and first == 1 then guestCounts[want] = #list end
+    if bursting and not stopped then guestBurst = guestBurst - 1 end
     if fixed > 0 then
         guestFixed = guestFixed + fixed
         guestByClass[want] = (guestByClass[want] or 0) + fixed

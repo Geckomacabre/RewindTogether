@@ -1,0 +1,76 @@
+--[[
+    Rewind Together - a share of one frame, and work spread over frames
+
+    MEASURED (live, 4 Dec 2026, rt.prof on the host, 78 s of play): the mod
+    took 45 ms a second of the host's game thread, with 78 passes of 8 ms or
+    more and the longest 27 ms - felt as mouse jitter. Most of it came in
+    single frames: a module doing its whole list (every wall's skin, every
+    machine and light, a class of 490 tapes) in one call every few seconds.
+
+    So those calls stop when their share is used and go on from where they
+    stopped next time. Budget.over(us) gives a check that says when `us`
+    microseconds have gone since it was made (the performance counter,
+    prof.lua). Budget.steps runs a list of steps - each a function that may
+    add more, or ask to run again - until the share is used, and picks up
+    there on the next call. A step keeps only numbers and strings between
+    calls (PROJECT.md 5): each step finds its actors again.
+]]
+
+local Budget = {}
+
+Budget.US = 1000          -- a call's share of a frame, in microseconds
+
+local clockFn = nil
+--- Microseconds (tests set their own clock).
+function Budget.now()
+    if clockFn then return clockFn() end
+    return require("prof").clock()
+end
+function Budget.setClock(fn) clockFn = fn end
+
+--- A check that turns true once `us` microseconds have gone.
+function Budget.over(us)
+    local t0, limit = Budget.now(), us or Budget.US
+    return function() return Budget.now() - t0 >= limit end
+end
+
+--- A job of steps. Each step is called as step(job); it returns "again" to
+--- be called again next time (a list it has not finished), anything else
+--- when it is done. job.acc is the job's own table for what it gathers.
+function Budget.job(steps)
+    return { steps = steps or {}, i = 1, acc = {} }
+end
+
+--- Add a step after the ones already queued.
+function Budget.add(job, step) job.steps[#job.steps + 1] = step end
+
+--- Run the job's steps until `over()` (at least one runs). True when the
+--- last step has finished.
+function Budget.steps(job, over)
+    job.over = over
+    while job.i <= #job.steps do
+        local step = job.steps[job.i]
+        if step(job) ~= "again" then job.i = job.i + 1 end
+        if over() then break end
+    end
+    return job.i > #job.steps
+end
+
+--- Go through `list` from job-held offset `key`, calling fn(item) on each,
+--- until the job's check (or `over`) says stop - at least `min` items.
+--- Returns "again" if items are left.
+function Budget.each(job, key, list, fn, over, min)
+    over = over or job.over or function() return false end
+    local i = (job[key] or 0) + 1
+    local first = i
+    while i <= #list do
+        fn(list[i])
+        if i - first + 1 >= (min or 1) and over() then break end
+        i = i + 1
+    end
+    if i >= #list then job[key] = nil return nil end
+    job[key] = i
+    return "again"
+end
+
+return Budget
