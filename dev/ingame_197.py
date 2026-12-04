@@ -22,7 +22,7 @@ What it does, in this order:
      and passes per second about the frame rate.
   5. A screenshot of each window at the key checks and at the end, and a
      summary: PASS / FAIL / MANUAL with the evidence.
-Reports and screenshots go to C:\\Users\\Johna\\orca-reports\\ingame-197\\<time>\\.
+Reports and screenshots go to %RT_REPORTS% (default dev/runs/ingame-197)/<time>/.
 
 SAFE BY DESIGN: the bridge Lua here only reads (positions, visibility,
 material parents, door flags, widget texts, the camera). No transform or
@@ -47,7 +47,7 @@ import bridge  # noqa: E402
 
 WIN64 = bridge.WIN64
 LOG = os.path.join(WIN64, "RewindTogether.log")
-REPORTS = r"C:\Users\Johna\orca-reports\ingame-197"
+REPORTS = os.environ.get("RT_REPORTS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs", "ingame-197"))
 
 
 # ----------------------------------------------------------------- results --
