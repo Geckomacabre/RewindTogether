@@ -5575,7 +5575,16 @@ T.expansion = H.obj("StoreExpansion_C", { Unlocked = false, Price = 500000 })
 T.expansion.GetFName = function() return FName("StoreExpansion_C_7") end
 T.sector = H.obj("UI_StoreExpansion_Sector_C", { __isActor = false, ["Store Expansion ID"] = 3,
     ["Store Expansion Ref"] = T.expansion })
+-- REPORTED (live, 4 Dec 2026): five of the eight rooms read "Text Block /
+-- 9999$" on a guest - this build's room fields are _A, _B, _C, _ExtraStorage,
+-- _MagicScoop besides _Adult and _Northest_L/_R (the dump of 3 Dec 2026), and
+-- only the old names were looked at. Room 7 is the extra storage, this build's.
+T.expansion7 = H.obj("StoreExpansion_ExtraStorage_C", { Unlocked = false, Price = 150000 })
+T.expansion7.GetFName = function() return FName("StoreExpansion_ExtraStorage_C_1") end
+T.sector7 = H.obj("UI_StoreExpansion_Sector_C", { __isActor = false, ["Store Expansion ID"] = 7,
+    ["Store Expansion Ref"] = T.expansion7 })
 T.mapW = H.obj("UI_StoreExpansion_Widget_C", { __isActor = false, UI_StoreExpansion_Sector_3 = T.sector,
+    UI_StoreExpansion_Sector_ExtraStorage = T.sector7,
     ["Click Map Button Event"] = function(_, sector, ref)
         T.rooms[#T.rooms + 1] = { sector = sector, ref = ref }
         ref.Unlocked = true
@@ -5592,7 +5601,10 @@ UE.findFirst = function(short)
     return T.real.findFirst(short)
 end
 UE.findAll = function(short)
-    if short == "StoreExpansion_C" then return { T.onHost and T.expansion or T.guestExpansion } end
+    if short == "StoreExpansion_C" then
+        if T.onHost then return { T.expansion, T.expansion7 } end
+        return { T.guestExpansion, T.guestExpansion7 }
+    end
     if short == "StoreLevel_Machine_C" then return T.onHost and {} or { T.board } end
     return T.real.findAll(short)
 end
@@ -5677,7 +5689,8 @@ UIM.tickHost(T.now)
 local state = nil
 for _, s in ipairs(sentStrings) do if s:find("uim|", 1, true) then state = s end end
 check("the host tells the guests its sign's ad and its map's rooms",
-      state ~= nil and state:find("ss=4", 1, true) ~= nil and state:find("x3=StoreExpansion_C_7", 1, true) ~= nil,
+      state ~= nil and state:find("ss=4", 1, true) ~= nil and state:find("x3=StoreExpansion_C_7", 1, true) ~= nil
+      and state:find("x7=StoreExpansion_ExtraStorage_C_1", 1, true) ~= nil,
       tostring(state))
 
 -- The guest: the host's ad on its own sign, its own map linked to its own
@@ -5688,7 +5701,12 @@ T.guestExpansion = H.obj("StoreExpansion_C", { Unlocked = false })
 T.guestExpansion.GetFName = function() return FName("StoreExpansion_C_7") end
 T.guestSector = H.obj("UI_StoreExpansion_Sector_C", { __isActor = false, ["Store Expansion ID"] = 3,
     ["Set Reference And Construct"] = function(self, e) self["Store Expansion Ref"] = e end })
-T.guestMap = onScreen(H.obj("UI_StoreExpansion_Widget_C", { __isActor = false, UI_StoreExpansion_Sector_3 = T.guestSector }),
+T.guestExpansion7 = H.obj("StoreExpansion_ExtraStorage_C", { Unlocked = false })
+T.guestExpansion7.GetFName = function() return FName("StoreExpansion_ExtraStorage_C_1") end
+T.guestSector7 = H.obj("UI_StoreExpansion_Sector_C", { __isActor = false, ["Store Expansion ID"] = 7,
+    ["Set Reference And Construct"] = function(self, e) self["Store Expansion Ref"] = e end })
+T.guestMap = onScreen(H.obj("UI_StoreExpansion_Widget_C", { __isActor = false, UI_StoreExpansion_Sector_3 = T.guestSector,
+    UI_StoreExpansion_Sector_ExtraStorage = T.guestSector7 }),
                       "StoreExpansion_Machine_C")
 T.board = H.obj("StoreLevel_Machine_C", {
     ["Set the crossmark location"] = function(self, level, page) self.mark = { level, page } end,
@@ -5703,6 +5721,8 @@ check("a guest's sidewalk sign shows the host's ad", T.guestSign["Sale Type"] ==
 check("a guest's expansion map is linked to the guest's own copy of each room's expansion, the game's own way",
       T.guestSector["Store Expansion Ref"] == T.guestExpansion,
       tostring(T.guestSector["Store Expansion Ref"]))
+check("... including this build's rooms (_A, _B, _C, _ExtraStorage, _MagicScoop), not only the October build's names",
+      T.guestSector7["Store Expansion Ref"] == T.guestExpansion7, tostring(T.guestSector7["Store Expansion Ref"]))
 check("the level board's cross-mark and post-its are at the store's level",
       T.board.mark ~= nil and T.board.mark[1] == 12 and T.board.mark[2] == 0 and T.board.postits == 12,
       T.board.mark and ("%s, page %s"):format(tostring(T.board.mark[1]), tostring(T.board.mark[2])) or "not drawn")

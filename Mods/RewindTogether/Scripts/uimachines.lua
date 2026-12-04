@@ -91,9 +91,22 @@ local STATIONS = { [2] = "SlushMachine_C", [3] = "PopcornMachine_C", [4] = "Cott
 local CONSOLE_PRICE, CONSOLE_LEVEL = 150.0, 21
 local CONSOLE_NAME  = { "/Game/VideoStore/localization/interface/Interface.Interface", "Interface_ConsoleRental_Title" }
 local CONSOLE_THUMB = "/Game/VideoStore/asset/prop/ConsoleRental/T_ConsoleRental-T.T_ConsoleRental-T"
-local SECTORS = { "UI_StoreExpansion_Sector", "UI_StoreExpansion_Sector_1", "UI_StoreExpansion_Sector_3",
+--[[
+    The map's rooms, by the widget's own field names. REPORTED (live, 4 Dec
+    2026, 1.9.6, the friend on a guest, a screenshot): three rooms read
+    "E $1,500", "C $2,500", "F $750", the other five "Text Block / 9999$".
+    The list here was the October build's: in this one (the dump of
+    full-20261203, UI_StoreExpansion_Widget) the rooms are _A, _B, _C,
+    _ExtraStorage and _MagicScoop besides the three that kept their names -
+    so the host sent, and the guest linked, only those three. Both builds'
+    names are kept: a field that is not there costs one failed read.
+]]
+local SECTORS = { "UI_StoreExpansion_Sector_A", "UI_StoreExpansion_Sector_B", "UI_StoreExpansion_Sector_C",
                   "UI_StoreExpansion_Sector_Adult", "UI_StoreExpansion_Sector_Northest_L",
-                  "UI_StoreExpansion_Sector_Northest_R" }
+                  "UI_StoreExpansion_Sector_Northest_R", "UI_StoreExpansion_Sector_ExtraStorage",
+                  "UI_StoreExpansion_Sector_MagicScoop",
+                  -- the October build's
+                  "UI_StoreExpansion_Sector", "UI_StoreExpansion_Sector_1", "UI_StoreExpansion_Sector_3" }
 
 local SEND_EVERY  = 13.0     -- host: what the guests' copies need, when it changed;
                              -- MEASURED 23 ms on the host's frame a send, so not every 2 s
