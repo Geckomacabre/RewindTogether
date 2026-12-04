@@ -565,6 +565,7 @@ local function buildPhases()
     add("Tutorials.tickGuest", T, function(now) require("tutorials").tickGuest(now) end, sess)
     add("QuestMarks.tickGuest", T, opt("questmarks", "tickGuest"), sess)
     add("DayEnd.tickGuest", T, opt("dayend", "tickGuest"), sess)
+    add("Events.tick", T, opt("events", "tick"), sess)
     add("ShareLog.tick", T, function(now) require("sharelog").tick(now) end, sess)
     -- Host side.
     add("World.tickHost", T, function(now) World.tickHost(now) end, host)

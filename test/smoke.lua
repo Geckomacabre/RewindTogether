@@ -12069,6 +12069,81 @@ Conc.reset()
 M.reset()
 end
 
+do
+print("\n-- the calendar's events on a guest (1.9.7 live: the Fall Harvest only on the host) --")
+local Ev = require("events")
+local Chan = require("rpcchan")
+local E = { keep = { server = UE.IsServer, client = UE.IsClient, sa = UE.IsStandalone, ff = UE.findFirst, fa = UE.findAll,
+                     load = UE.load, ready = Chan.isReady, bc = Chan.broadcast },
+            sent = {}, calls = {}, loaded = {} }
+Ev.reset()
+local function host() UE.IsServer, UE.IsClient = function() return true end, function() return false end end
+local function guest() UE.IsServer, UE.IsClient = function() return false end, function() return true end end
+UE.IsStandalone = function() return false end
+Chan.isReady = function() return true end
+Chan.broadcast = function(t, f) E.sent[#E.sent + 1] = { t = t, f = f } return 1 end
+-- HOST: its EventSystem spawned today's Harvest; the Construct Only copy of tomorrow's is not in the list.
+local harvest = H.obj("Event_Fall-Harvest_C", {})
+local hostES = H.obj("EventSystem_C", { ["Events Spawned"] = { harvest }, ["Store Level"] = 2 })
+host()
+UE.findFirst = function(short) if short == "EventSystem_C" then return hostES end return E.keep.ff(short) end
+Ev.tick(7000)
+local m = E.sent[#E.sent]
+check("the host sends today's events, its store level and the terrace",
+      m ~= nil and m.t == "events" and m.f.e == "Event_Fall-Harvest_C" and m.f.s == "2" and m.f.t == "0",
+      m and ("%s %s %s"):format(tostring(m.f.e), tostring(m.f.s), tostring(m.f.t)) or "nothing sent")
+local n = #E.sent
+Ev.tick(7001.5)
+check("...and not again while nothing changes", #E.sent == n, #E.sent - n)
+-- GUEST: its own EventSystem does what the host's did, with its own functions.
+guest()
+local spawned = {}
+local guestES = H.obj("EventSystem_C", { ["Events Spawned"] = spawned, ["Store Level"] = 0,
+    ["Clear previous event"] = function(self) E.calls[#E.calls + 1] = "clear" for i = #spawned, 1, -1 do spawned[i] = nil end end,
+    ["Spawn Event Actor"] = function(self, cls)
+        E.calls[#E.calls + 1] = "spawn " .. tostring(cls.path) .. " @level " .. tostring(self["Store Level"])
+        spawned[#spawned + 1] = H.obj(cls.short, {})
+    end,
+    ["Do we load Terrace or not"] = function() E.calls[#E.calls + 1] = "terrace" end })
+UE.findFirst = function(short) if short == "EventSystem_C" then return guestES end return E.keep.ff(short) end
+UE.load = function(path)
+    local short = path:match("%.([^%.]+)$")
+    return H.obj("BlueprintGeneratedClass", { __isActor = false, path = path, short = short })
+end
+Ev._onEvents(m and m.f or {})
+Ev.tick(7002)
+check("the guest's EventSystem clears, spawns the host's Harvest from its own class at the host's store level, then sets its terrace",
+      E.calls[1] == "clear"
+      and E.calls[2] == "spawn /Game/VideoStore/asset/outside/EventSystem/Events/fall/Event_Fall-Harvest.Event_Fall-Harvest_C @level 2"
+      and E.calls[3] == "terrace" and #E.calls == 3, table.concat(E.calls, " | "))
+Ev.tick(7003.5)
+check("once there, it is left alone", #E.calls == 3, table.concat(E.calls, " | "))
+-- A name that is not one of the game's events is never spawned.
+Ev._onEvents({ e = "Event_Fall-Harvest_C,Nuke_C", s = "2", t = "0" })
+Ev.tick(7005)
+check("a class that is not one of the game's events is ignored", #E.calls == 3, table.concat(E.calls, " | "))
+-- The host's day moves on: no event, the terrace back.
+Ev._onEvents({ e = "", s = "2", t = "1" })
+Ev.tick(7006.5)
+check("the next day: the guest's event goes (its level with it) and the terrace is decided again",
+      E.calls[4] == "clear" and E.calls[5] == "terrace" and #spawned == 0, table.concat(E.calls, " | "))
+-- A terrace that never comes is not asked for forever.
+for i = 1, 6 do Ev.tick(7008 + i * 1.5) end
+check("a setup that does not take is tried a few times, not every second", #E.calls <= 9, #E.calls)
+-- Fireworks: the host's Trigger, played on the guest's own copy at the same place.
+local fwHere = H.obj("BP_Fireworks_Multi_C", { K2_GetActorLocation = function() return { X = 5200, Y = -900, Z = 400 } end,
+    Trigger = function() E.calls[#E.calls + 1] = "boom" end })
+UE.findAll = function(short) if short == "BP_Fireworks_Multi_C" then return { fwHere } end return E.keep.fa(short) end
+local before = #E.calls
+Ev._onFx({ n = "1", f1 = "fw;5203;-898;401" })
+check("the host's fireworks go off on the guest's copy", E.calls[before + 1] == "boom", table.concat(E.calls, " | "))
+Ev._onFx({ n = "1", f1 = "fw;9000;9000;0" })
+check("...and none far from where the host's stand", #E.calls == before + 1, #E.calls)
+UE.IsServer, UE.IsClient, UE.IsStandalone, UE.findFirst, UE.findAll, UE.load, Chan.isReady, Chan.broadcast =
+    E.keep.server, E.keep.client, E.keep.sa, E.keep.ff, E.keep.fa, E.keep.load, E.keep.ready, E.keep.bc
+Ev.reset()
+end
+
 if #failures > 0 then
     print(("%d CHECK(S) FAILED:"):format(#failures))
     for _, f in ipairs(failures) do print("   " .. f) end
