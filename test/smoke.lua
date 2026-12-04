@@ -11806,6 +11806,104 @@ do
     end
 end
 
+do
+print("\n-- nametags: only on a ready pawn, by the engine's own Add Component, never into a dead object (players.lua) --")
+-- MEASURED (a friend's guest log, 1.9.6): after "rt.safety reset" the tag
+-- failed three times at once - "the UObject instance is nullptr ... in method
+-- 'RegisterComponent'" - and nametags were switched off again.
+local Players = require("players")
+local Safety = require("safety")
+local K = { findAll = UE.findAll, sa = UE.IsStandalone, pawn = UE.GetPawn, pc = UE.GetPlayerController }
+local OP = "creating a floating nametag (Config.ShowNametags)"
+local pawns = {}
+UE.findAll = function(short) if short == "Player_Character_C" then return pawns end return K.findAll(short) end
+UE.IsStandalone = function() return false end
+UE.GetPawn = function() return nil end
+UE.GetPlayerController = function() return nil end
+local made, intoDead = 0, 0
+local constructedBefore = #(H.constructCalls or {})
+local function liveTag()
+    local t = H.obj("TextRenderComponent", { __isActor = false })
+    t.IsRegistered = function() return true end
+    for _, m in ipairs({ "SetText", "SetHorizontalAlignment", "SetVerticalAlignment", "SetWorldSize",
+                         "SetTextRenderColor", "K2_SetRelativeLocation", "SetVisibility", "K2_SetWorldRotation" }) do
+        t[m] = function() t.calls = (t.calls or 0) + 1 end
+    end
+    return t
+end
+-- What the friend's game handed back: passes UE.valid, a null UObject behind.
+local function deadTag()
+    local t = H.obj("TextRenderComponent", { __isActor = false })
+    t.IsRegistered = function() error("Tried calling a member function but the UObject instance is nullptr") end
+    setmetatable(t, { __index = function(_, k) return function() intoDead = intoDead + 1 error("nullptr in " .. k) end end })
+    return t
+end
+local function pawn(o)
+    local root = (not o.noRoot) and H.obj("CapsuleComponent", { __isActor = false, IsRegistered = function() return true end }) or nil
+    local p = H.obj("Player_Character_C", { RootComponent = root, HasActorBegunPlay = function() return true end })
+    p.AddComponentByClass = function(self, cls, manual, at, deferred)
+        made = made + 1
+        local c = o.make()
+        local okR, reg = pcall(function() return c:IsRegistered() end)
+        self.attached = (okR and reg) and c or nil
+        self.lastAt, self.lastManual = at, manual
+        return c
+    end
+    p.GetComponentByClass = function(self) return self.attached end
+    return p
+end
+H.staticObjects["/Script/Engine.TextRenderComponent"] = H.obj("Class", { __isActor = false })
+Players._forgetClass()
+Safety.reset()
+Players.init({ ShowNametags = true, SafeMode = false, NametagMaxDistance = 2000 })
+Players.clearNametags()
+
+-- 1) A pawn without a root: nothing is constructed, ever.
+pawns = { pawn({ noRoot = true, make = liveTag }) }
+for i = 0, 40 do Players.updateNametags(500 + i) end
+check("a pawn without a RootComponent gets no component made on it", made == 0, ("%d made"):format(made))
+
+-- 2) The game hands back a dead object: no call into it, no crash, a later
+-- try (backoff), and nametags NOT switched off.
+local dead = pawn({ make = deadTag })
+pawns = { dead }
+Players.updateNametags(1000)
+Players.updateNametags(1001)
+check("a pawn just seen waits before it gets a tag", made == 0, ("%d made"):format(made))
+Players.updateNametags(1002.1)
+local try = Players._tagTry()[dead:GetFullName()]
+check("a dead object back is never called into, and the next try waits (backoff)",
+      made == 1 and intoDead == 0 and try ~= nil and try.tries == 1 and try.nextAt > 1003,
+      ("%d made, %d calls into it, next at %s"):format(made, intoDead, try and tostring(try.nextAt) or "-"))
+for i = 1, 6 do Players.updateNametags(1002.1 + i * 0.25) end
+check("and not every tick: still one try a second and a half on", made == 1, ("%d made"):format(made))
+for i = 1, 800 do Players.updateNametags(1010 + i * 0.25) end
+check("it gives up on that pawn after a few spaced tries, never into the dead object",
+      made == 6 and intoDead == 0, ("%d made, %d calls into it"):format(made, intoDead))
+check("and nametags are not switched off (nothing back is not an error)", not Safety.isBlocked(OP))
+
+-- 3) Success: made by the engine at the tag's height, attached to the root, its text set.
+made = 0
+local good = pawn({ make = liveTag })
+pawns = { good }
+Players.updateNametags(2000)
+Players.updateNametags(2002.5)
+local tag = good.attached
+check("a ready pawn gets its tag: by AddComponentByClass, attached to the root at the tag's height, text set",
+      made == 1 and tag ~= nil and (tag.calls or 0) >= 1 and good.lastManual == false
+      and good.lastAt ~= nil and good.lastAt.Translation.Z > 50,
+      ("%d made, %s"):format(made, tostring(tag)))
+for i = 1, 8 do Players.updateNametags(2003 + i) end
+check("and only once (the live tag is found again)", made == 1, ("%d made"):format(made))
+check("and the hand-made StaticConstructObject + RegisterComponent path is never taken",
+      #(H.constructCalls or {}) == constructedBefore)
+
+UE.findAll, UE.IsStandalone, UE.GetPawn, UE.GetPlayerController = K.findAll, K.sa, K.pawn, K.pc
+Players.clearNametags()
+H.staticObjects["/Script/Engine.TextRenderComponent"] = nil
+Players._forgetClass()
+end
+
 if #failures > 0 then
     print(("%d CHECK(S) FAILED:"):format(#failures))
     for _, f in ipairs(failures) do print("   " .. f) end
