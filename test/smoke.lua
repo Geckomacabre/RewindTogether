@@ -9933,6 +9933,101 @@ check("put back on the floor where the host has it, and no longer \"Currently in
 check("... and its physics flag is the game's own (not written)", tape["Simulated Physics"] == false)
 end
 
+do
+print("\n-- holographic tapes and game cartridges on a guest (tapeart.lua) --")
+-- A guest's tape is spawned by replication: its construction script picks the
+-- material on rarity 0 (bp/Cartridge_Base.txt @556) before Product Structure
+-- lands; a game cartridge's Create Materials runs on genre 0 (-> black).
+local TapeArt = require("tapeart")
+local T = { real = { findAll = UE.findAll, isClient = UE.IsClient, load = UE.load }, list = {}, client = true }
+local B, BX, GD = "BaseStructure_2_FBB12C464AE570CAFD12ED8506160683", "BoxData_25_B5A798DA4F509BDCCF4B189171C1DA10",
+                  "GameData_34_BCBD34374FEBA7FBF4BCDAA8AD713241"
+local SKUF, RARF = "SKU_26_C5F25F4E49D05A4DEC2DEEAE5AEE5876", "Rarityoftheprint_21_2CE41A2E4CFBE62E26CA5AA1867213B8"
+local GEN, HOL = "Genre_39_8F38DC364314469FC08A2AB858AC3CF8", "ColorCartridgeHolo_46_BFAE8900401A1796312A22A78236D572"
+local VHS = "/Game/VideoStore/core/shader/VHS/M_VHS_Master.M_VHS_Master"
+local HOLO = "/Game/VideoStore/core/shader/VHS/M_VHS_Master-Holographic.M_VHS_Master-Holographic"
+local BLACK = "/Engine/EngineDebugMaterials/BlackUnlitMaterial.BlackUnlitMaterial"
+local SAGA_GREEN = "/Game/VideoStore/asset/textures/T_SAGA_A_01/MI_SAGA_Green.MI_SAGA_Green"
+local SAGA_COVER = "/Game/VideoStore/core/shader/VideoGame/MI_VideoGame_Master_Saga.MI_VideoGame_Master_Saga"
+local GENERIC_COVER = "/Game/VideoStore/core/shader/VideoGame/M_VideoGame_Master.M_VideoGame_Master"
+T.assets, T.loads = {}, 0
+local function asset(path)
+    if not T.assets[path] then
+        T.assets[path] = H.obj("Material", { __isActor = false })
+        T.assets[path].GetFullName = function() return "Material " .. path end
+    end
+    return T.assets[path]
+end
+local function mid(parentPath)
+    return H.obj("MaterialInstanceDynamic", { __isActor = false, Parent = parentPath and asset(parentPath) or nil })
+end
+local function tape(cls, product, mats)
+    local t = H.obj(cls, mats or {})
+    t["Product Structure"] = product
+    t.made, t.applied = {}, 0
+    t.Mesh = H.obj("StaticMeshComponent", { __isActor = false,
+        CreateDynamicMaterialInstance = function(_, slot, par, name)
+            if not (type(name) == "table" and name.__fname and name:ToString() == "None") then error("named MID") end
+            local m = H.obj("MaterialInstanceDynamic", { __isActor = false, Parent = par })
+            t.made[#t.made + 1] = { slot = slot, mat = m }
+            return m
+        end })
+    t["Apply Material"] = function(self) self.applied = self.applied + 1 end
+    T.list[#T.list + 1] = t
+    return t
+end
+local function film(sku, rarity) return { [B] = { [RARF] = rarity, [BX] = { [SKUF] = sku } } } end
+local function game(sku, genre, holo) return { [B] = { [GD] = { [SKUF] = sku, [GEN] = genre, [HOL] = holo } } } end
+UE.findAll = function(short) if short == "Cartridge_Base_C" then return T.list end return T.real.findAll(short) end
+UE.IsClient = function() return T.client end
+UE.load = function(path) T.loads = T.loads + 1 return asset(path) end
+
+T.holo  = tape("videotape_C", film(4121823, 3), { Material = mid(VHS) })     -- built before rarity 3 came
+T.plain = tape("videotape_C", film(4121824, 1), { Material = mid(VHS) })
+T.good  = tape("videotape_C", film(4121825, 3), { Material = mid(HOLO) })
+T.empty = tape("videotape_C", film(0, 0), { Material = mid(VHS) })            -- Product Structure not here yet
+T.game  = tape("videogame_cartridge_C", game(9100, 2, 3),
+               { ["Material Cartridge"] = mid(BLACK), ["Material Cover"] = mid(GENERIC_COVER) })
+TapeArt.reset()
+TapeArt.tickGuest(1000)
+check("a guest's holographic tape on the plain master gets a new, unnamed holographic material on slot 0",
+      #T.holo.made == 1 and T.holo.made[1].slot == 0 and T.holo.Material == T.holo.made[1].mat
+      and T.holo.Material.Parent == asset(HOLO), ("made %d"):format(#T.holo.made))
+check("... and its own Apply Material draws the film on it", T.holo.applied == 1, tostring(T.holo.applied))
+check("a plain tape already on the plain master is left alone", #T.plain.made == 0 and T.plain.applied == 0)
+check("a holographic tape already on the holographic master is left alone", #T.good.made == 0 and T.good.applied == 0)
+check("a tape whose Product Structure has not arrived is not touched yet", #T.empty.made == 0 and T.empty.applied == 0)
+check("a game cartridge gets the host's plastic (palette 3, Saga -> MI_SAGA_Green) on slot 1 and the Saga cover on slot 2",
+      T.game["Material Cartridge"].Parent == asset(SAGA_GREEN) and T.game["Material Cover"].Parent == asset(SAGA_COVER)
+      and #T.game.made == 2 and T.game.applied == 1,
+      ("made %d, applied %d"):format(#T.game.made, T.game.applied))
+-- The data lands; a pass later the waiting tape is dressed, the fixed ones are not touched again.
+T.empty["Product Structure"] = film(4121826, 3)
+TapeArt.tickGuest(1001)
+check("once its Product Structure lands, the waiting tape is dressed holographic",
+      #T.empty.made == 1 and T.empty.Material.Parent == asset(HOLO) and T.empty.applied == 1)
+check("a tape already re-dressed is only read on the next pass (no second material)",
+      #T.holo.made == 1 and T.holo.applied == 1 and #T.game.made == 2)
+-- Genre 0 has no cartridge plastic in Create Materials: black, as on the host.
+T.g0 = tape("videogame_cartridge_C", game(9101, 0, 0), { ["Material Cartridge"] = mid(SAGA_GREEN), ["Material Cover"] = mid(GENERIC_COVER) })
+TapeArt.tickGuest(1002)
+check("a genre-0 game cartridge comes out black like the host's (Create Materials' null pick)",
+      T.g0["Material Cartridge"].Parent == asset(BLACK) and #T.g0.made == 1)
+-- A rebuild that does not take is given up after a few tries.
+T.stuck = tape("videotape_C", film(4121827, 3), { Material = mid(VHS) })
+T.stuck.Mesh.CreateDynamicMaterialInstance = function() return nil end
+for i = 1, 6 do TapeArt.tickGuest(1002 + i) end
+check("a tape that cannot be re-dressed is given up on, not retried forever", TapeArt.stats().failed >= 1)
+-- The host never does any of it.
+T.client = false
+T.hostTape = tape("videotape_C", film(4121828, 3), { Material = mid(VHS) })
+TapeArt.reset()
+TapeArt.tickGuest(2000)
+check("the host does nothing (its tapes are built with their save)", #T.hostTape.made == 0 and T.hostTape.applied == 0)
+UE.findAll, UE.IsClient, UE.load = T.real.findAll, T.real.isClient, T.real.load
+TapeArt.reset()
+end
+
 -- --------------------------------------------------------------- verdict --
 
 print("")

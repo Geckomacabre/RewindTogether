@@ -425,6 +425,7 @@ local function tick()
             StaffBook.reset()
             Calendar.reset()
             Repairs.reset()
+            require("tapeart").reset()
             Bodies.reset()
             Character.reset()
             CarrySync.reset()
@@ -515,6 +516,9 @@ local function tick()
     phase("Calendar.tickGuest") Calendar.tickGuest(now)
     -- The repair desk and the console rental (repairs.lua).
     phase("Repairs.tickGuest") Repairs.tickGuest(now)
+    -- Holographic tapes and game cartridges on the material their product
+    -- asks for, not the one built before it arrived (tapeart.lua).
+    phase("TapeArt.tickGuest") require("tapeart").tickGuest(now)
     -- A conversation the host stopped saying closes (talksync.lua).
     phase("TalkSync.tickGuest") TalkSync.tickGuest()
 
