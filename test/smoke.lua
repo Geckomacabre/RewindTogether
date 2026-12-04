@@ -4427,8 +4427,8 @@ local stale = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 0, Z = 0 }, asGuest)
 check("a New Day clicked from another page than the host's is not taken for this one", stale == false and E.days == 0,
       tostring(stale))
 local newDay = DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest)
-check("a guest starts the next day on the host: the button greyed, the game's Go to Next day event, as that guest",
-      newDay == true and E.days == 1 and hostSummary.UX_Button_NewDay.on == false and E.as[2] == rpcGuestPC,
+check("a guest starts the next day on the host: the button greyed, the game's Go to Next day event - as the host's (its morning popups stay the host's)",
+      newDay == true and E.days == 1 and hostSummary.UX_Button_NewDay.on == false and #E.as == 1,
       ("ran %s, %d new day(s)"):format(tostring(newDay), E.days))
 check("and only once", DayEnd.onGuest(rpcGuestPC, { X = 2, Y = 1, Z = 0 }, asGuest) == false and E.days == 1)
 hostSummary.IsInViewport = function() return false end
@@ -10405,6 +10405,21 @@ end
 M._play("38\tDoor_FrontDoor_C\t1734.0,-784.0,50.0\t1")
 check("the front door's close-the-store prompt shows on the guest when the host's does",
       D.calls[5] == "prompt true", tostring(D.calls[5]))
+-- The dealer's crack, then the host clicks it wide open: Interaction forgets
+-- the crack (Open false) before Toggle Door(true, 0).
+local ajar = H.obj("Door_Backstore_C", { K2_GetActorLocation = function() return { X = 2582, Y = -2659.5, Z = -30 } end,
+    Open = true, ["Half Open"] = true,
+    ["Toggle Door"] = function(self, open, angle)
+        if self.Open == open then D.calls[#D.calls + 1] = "already" return end
+        D.calls[#D.calls + 1] = "wide " .. tostring(open) .. "," .. ("%g"):format(angle) self.Open = open
+    end })
+UE.findAll = function(short)
+    if short == "Door_Backstore_C" then return { ajar } end
+    return realFind2(short)
+end
+M._play("35\tDoor_Backstore_C\t2582.0,-2659.5,-30.0\t1,0")
+check("the guest's ajar back door opens wide when the host's is clicked open (not left ajar)",
+      D.calls[6] == "wide true,0" and ajar["Half Open"] == false, tostring(D.calls[6]))
 UE.findAll = realFind2
 UE.IsServer, UE.IsClient, Chan.isReady, Chan.broadcast, UE.findAll =
     D.real.isServer, D.real.isClient, D.real.ready, D.real.broadcast, D.real.findAll
@@ -10428,13 +10443,18 @@ local function door(cls, at, st)
         Open = st.open, ["Half Open"] = st.half, Interactable = st.usable,
         Widget3D = H.obj("WidgetComponent", { __isActor = false, IsVisible = function() return st.prompt end }),
         GetFullName = function() return cls .. " /Game/Maps/Store." .. cls .. "_1" end,
-        ["Toggle Door"] = function(self, open, angle) calls[#calls + 1] = "toggle " .. tostring(open) .. "," .. ("%g"):format(angle) self.Open = open end,
+        ["Toggle Door"] = function(self, open, angle)
+            if self.Open == open then return end              -- @3061
+            calls[#calls + 1] = "toggle " .. tostring(open) .. "," .. ("%g"):format(angle)
+            self.Open, self["Half Open"] = open, open and angle ~= 0
+        end,
         ["Set Interactable"] = function(self, on) calls[#calls + 1] = "usable " .. tostring(on) self.Interactable = on end,
         ["Toggle 3D Widget"] = function(_, on) calls[#calls + 1] = "prompt " .. tostring(on) st.prompt = on end })
 end
 local hostDoors = {
     door("Door_FrontDoor_C", { X = 1734, Y = -784, Z = 50 }, { open = true, half = false, usable = true, prompt = true }),
     door("Door_BackAlley_Coiling_C", { X = 10, Y = 10, Z = 0 }, { open = false, half = false, usable = false, prompt = false }),
+    door("Door_Adult_C", { X = 900, Y = 900, Z = 0 }, { open = true, half = false, usable = true, prompt = false }),
 }
 UE.IsServer, UE.IsStandalone = function() return true end, function() return false end
 Chan.isReady = function() return true end
@@ -10443,7 +10463,7 @@ UE.findAll = function(short) if short == "Door_C" then return hostDoors end retu
 Doors.reset()
 Doors.tickHost(100)
 local msg = sent[#sent]
-check("the host sends each door's state: the front door open, usable, its prompt shown; the coiling door left out",
+check("the host sends the day's doors: the front door open, usable, its prompt shown (not the coiling door, nor the adult door that opens itself)",
       msg ~= nil and msg.t == "doors" and msg.f.n == "1" and msg.f.d1 == "1734;-784;50;1011",
       msg and (tostring(msg.f.n) .. " " .. tostring(msg.f.d1)) or "nothing sent")
 Doors.tickHost(100.5)
@@ -10468,6 +10488,12 @@ local before = #calls
 Doors._onDoors({ n = "1", d1 = "2582;-2660;-30;1110" })
 check("a half-open door (the dealer's back door) opens the same crack, 25 degrees, and is usable",
       calls[before + 1] == "toggle true,25" and calls[before + 2] == "usable true", table.concat(calls, " | ", before + 1))
+-- The dealer's door, ajar here, clicked wide open on the host.
+before = #calls
+Doors._onDoors({ n = "1", d1 = "2582;-2660;-30;1010" })
+check("a door ajar here opened wide on the host opens wide here too (the crack forgotten first, as Interaction does)",
+      calls[before + 1] == "toggle true,0" and backGuest["Half Open"] == false and backGuest.Open == true,
+      table.concat(calls, " | ", before + 1))
 before = #calls
 Doors._onDoors({ n = "1", d1 = "5000;5000;0;1011" })
 check("a door the guest has no copy of nearby is left (no other door is moved)", #calls == before,

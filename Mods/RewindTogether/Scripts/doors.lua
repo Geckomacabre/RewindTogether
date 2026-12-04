@@ -1,5 +1,5 @@
 --[[
-    Rewind Together - every door as the host's: open or shut, and usable
+    Rewind Together - the store's doors as the host's: open or shut, usable
 
     REPORTED (1.9.6, the player on a guest): "friend says he can't close the
     door to start the next day". What a guest's game does with the front
@@ -14,14 +14,15 @@
         guest does not have: on a guest's copy it never binds. The door never
         became usable there and its prompt never showed - the guest was never
         told the store could be closed, and its own click did nothing.
-      * The door stands OPEN all day on the host (Core_Gamemode "End of the
-        day" @7149 opens it for the next morning; customers swing it). A
-        door's swing is a timer of its own (Door_C Toggle Door @3061), not
-        replicated; mirror.lua plays each swing as it happens since 6d5560f,
-        but a guest who joined after the last one had its door where its own
-        game left it - often shut. A guest's click is replayed on the host
-        from the guest's camera (guestinput.lua), so aimed at a shut door it
-        went through the host's open doorway and hit nothing.
+      * (Inferred, not measured.) The door stands open all day on the host
+        (Core_Gamemode "End of the day" @7149 opens it for the next morning;
+        customers swing it). A door's swing is a timer of its own (Door_C
+        Toggle Door @3061), not replicated; mirror.lua plays each swing as it
+        happens since 6d5560f, but a guest who joined after the last one has
+        its door where its own game left it (its level's Start Open, @1667).
+        A guest's click is replayed on the host from the guest's camera
+        (guestinput.lua): aimed at a door that is shut on its screen and open
+        on the host's, it can go through the host's doorway and hit nothing.
       * Nothing in the mod refused it: a guest's click on the front door is
         replayed on the host as any other, and the host's door closes and ends
         the day natively (Door Close -> Core_Gamemode "End of the day", bound in
@@ -31,9 +32,10 @@
 
     WHAT THIS DOES
 
-      * HOST: once a second, every door's state - open, half open (the
-        dealer's back door), usable, prompt shown - to the guests when it
-        changes, and every few seconds anyway (a guest who just joined).
+      * HOST: once a second, the state of the doors the day drives - the
+        front door(s) and the dealer's back door: open, half open, usable,
+        prompt shown - to the guests when it changes, and every few seconds
+        anyway (a guest who just joined).
       * GUEST: its copy of each door (the nearest of the class, within 40 cm)
         is put the same way, through the door's own functions: Toggle Door
         swings it with its sounds and does nothing where it already is,
@@ -60,6 +62,11 @@ local NEAR     = 40.0      -- cm
 local HALF     = 25.0      -- the dealer's "slightly open" (bp/BlackMarket.txt @4579)
 local MAX      = 24
 local SKIP     = { Door_BackAlley_Coiling_C = true }
+-- Only the doors whose state the store's day drives on the host alone (the
+-- weather, the open sign, the dealer). Not Door_Adult: it opens by itself for
+-- whoever walks in, on each machine (bp/Door_Adult.txt @15-@327); the other
+-- doors open by a click, which is replayed on the host and mirrored.
+local SYNCED   = { Door_FrontDoor_C = true, ["Door_Electronics-FrontDoor_C"] = true, Door_Backstore_C = true }
 -- Their own short names, so a list of one class is GetAllActorsOfClass (mirror.lua's lines carry them).
 local CLASSES  = {
     Door_FrontDoor_C  = "/Game/VideoStore/asset/prop/Door/Door_FrontDoor.Door_FrontDoor_C",
@@ -84,7 +91,7 @@ end
 function Doors._hostStates()
     local out = {}
     for _, d in ipairs(UE.findAll(DOOR_C) or {}) do
-        if UE.alive(d) and not SKIP[UE.ClassNameOf(d) or ""] then
+        if UE.alive(d) and SYNCED[UE.ClassNameOf(d) or ""] then
             local name = nil
             pcall(function() name = d:GetFullName() end)
             local place = name and placeOf[name]
@@ -138,13 +145,27 @@ local function nearestDoor(at)
     return best
 end
 
+--- A door ajar (Half Open) made shut-in-state, as Door_C Interaction does
+--- before it opens it wide (bp/Door.txt @70-@117). Returns true when it was ajar.
+function Doors.unhalf(d)
+    if UE.TryGet(d, "Half Open") ~= true then return false end
+    UE.TrySet(d, "Half Open", false)
+    UE.TrySet(d, "Open", false)
+    UE.TrySet(d, "Full close", false)
+    return true
+end
+
 --- Guest: one door put as the host's.
 function Doors._apply(entry)
     local x, y, z, o, h, i, w = tostring(entry):match("^(%-?%d+);(%-?%d+);(%-?%d+);([01])([01])([01])([01%-])$")
     if not x then return end
     local d = nearestDoor({ X = tonumber(x), Y = tonumber(y), Z = tonumber(z) })
-    if not d or SKIP[UE.ClassNameOf(d) or ""] then stats.missed = stats.missed + 1 return end
+    if not d or not SYNCED[UE.ClassNameOf(d) or ""] then stats.missed = stats.missed + 1 return end
     local open, half = o == "1", h == "1"
+    -- Ajar here, wide open on the host (the dealer's door clicked open):
+    -- the door's own Interaction first forgets the crack (@84-@106), or
+    -- Toggle Door would find it open already and do nothing (@3061).
+    if open and not half then Doors.unhalf(d) end
     if (UE.TryGet(d, "Open") == true) ~= open then
         -- Its own swing, sounds and all; a door already there does nothing (@3061).
         if UE.TryCall(d, "Toggle Door", open, (open and half) and HALF or 0.0) then stats.swung = stats.swung + 1 end

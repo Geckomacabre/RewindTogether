@@ -1320,10 +1320,13 @@ local function replay(pc, code, loc, rot)
     -- A click with something in hand: noted, with the requests near it.
     local held = (code == 1 or code == 2) and shortName(UE.TryGet(pawn, "Object Hold")) or nil
     local zonesBefore = held and zoneStates(lent) or nil
+    -- A door clicked: its state before and after, for the log (doors.lua).
+    local door = {}
     local ok, swaps, err = asGuest(pc, function()
         pawn["Look At Test"](pawn)
         local at = UE.TryGet(pawn, "ref Object Look At")
         lookedAt = UE.alive(at) and UE.ClassNameOf(at) or nil
+        if lookedAt and lookedAt:find("^Door") then door.obj, door.before = at, UE.TryGet(at, "Open") end
         if held then
             local comp = UE.TryGet(pawn, "ref Componant Look At")
             lookedComp = UE.valid(comp) and UE.ClassNameOf(comp) or nil
@@ -1337,6 +1340,7 @@ local function replay(pc, code, loc, rot)
         -- (machines.lua). Before the pawn, as the input stack orders them.
         if code == 1 then require("machines").pressed(pc, pawn) end
         pawn[action.event](pawn, {}, 0.0, 0.0, nil)
+        if door.obj then door.after, door.obj = UE.TryGet(door.obj, "Open"), nil end
         -- Do not leave an outline on the host's screen for what the guest
         -- was looking at.
         pcall(function() pawn["Trace from Camera Stop looking At"](pawn, true, true) end)
@@ -1345,6 +1349,10 @@ local function replay(pc, code, loc, rot)
     -- The flyers' tutorial popup comes after its Delays (Quest_AccessFlyers
     -- @1126), outside this window: tutorials.lua sends it to this guest.
     if lookedAt == "Flyers-Stack_C" then require("tutorials").noteCause(pc, "flyers") end
+    if door.before ~= nil then
+        Log.info("guest actions: %s's click on the %s (open: %s -> %s)", UE.PlayerNameOf(pc) or "a guest",
+                 lookedAt, tostring(door.before), tostring(door.after))
+    end
     if held then
         noteHandClick({ at = os.clock(), label = action.label, held = held, look = lookedAt, comp = lookedComp,
                         heldAfter = shortName(UE.TryGet(pawn, "Object Hold")),

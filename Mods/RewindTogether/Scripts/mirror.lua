@@ -636,6 +636,12 @@ local function play(line)
     end
     local fn = e[2]      -- a literal from LIST, never the message's text
     if e[1] == P.case and CASE_MOVES[fn] then Mirror._aimCase(actor) end
+    -- A door ajar here (the dealer's crack) opened wide on the host: its
+    -- Interaction forgot the crack first (bp/Door.txt @70-@117), or this copy
+    -- would find itself open already and stay ajar (@3061).
+    if e[1] == P.door and fn == "Toggle Door" and values[1] == true and (values[2] or 0) == 0 then
+        require("doors").unhalf(actor)
+    end
     if pcall(function() actor[fn](actor, table.unpack(values, 1, #e[3])) end) then
         stats.played = stats.played + 1
     end

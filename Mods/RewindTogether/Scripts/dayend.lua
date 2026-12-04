@@ -335,6 +335,13 @@ function DayEnd.onGuest(pc, loc, asGuest)
             UE.TryGet(w, NEWDAY):SetIsEnabled(false)
             w[EV_NEWDAY](w)
         end
+        -- NOT as the guest: Go to Next day event sets the morning hour at once
+        -- (Set Day Time -> Day Time is Update, @2577), and the morning's quests
+        -- and popups come from it (BlackMarket "Time Update Event" @7963: the
+        -- dealer's door, paper and quest). Inside the guest's window
+        -- (hostguard.lua) those would go to the guest who clicked, off the
+        -- host's screen. The new day is the store's, as if the host clicked.
+        asGuest = nil
     end
     if not fn then
         stats.clicksDropped = (stats.clicksDropped or 0) + 1
@@ -505,7 +512,10 @@ local function fill(w, fields)
     -- they stay greyed, it would not take the click).
     local e = type(fields.e) == "string" and fields.e:match("^([01])([01])$") and fields.e or nil
     hostTakesClicks = e ~= nil
-    if e and mouseWas == nil then summaryMouse(w, true) end
+    -- (Again when something else - a pause menu, a talk - took the mouse back.)
+    if e and (mouseWas == nil or UE.TryGet(UE.GetPlayerController(), "bShowMouseCursor") ~= true) then
+        summaryMouse(w, true)
+    end
     if e then
         local want = { [continueButton(w) or false] = e:sub(1, 1) == "1", [UE.TryGet(w, NEWDAY) or false] = e:sub(2, 2) == "1" }
         for b, on in pairs(want) do
