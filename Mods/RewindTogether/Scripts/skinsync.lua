@@ -212,6 +212,9 @@ function SkinSync.tickHost(now)
     return SkinSync._scanStep()
 end
 
+--- Fill phase (sched.lua): only while a scan is on.
+function SkinSync.busy() return scanJob ~= nil end
+
 --- Host: the scan's next share (from tickHost, every call while one is on).
 function SkinSync._scanStep()
     if not scanJob then return end
@@ -520,7 +523,7 @@ function newScanJob(full)
     job.cur, job.ent = { titles = {}, signs = {}, posters = {} }, { titles = {}, signs = {}, posters = {} }
     for _, base in ipairs(OWNERS) do
         Budget.add(job, function(j)
-            return Budget.each(j, "o" .. base, UE.findAll(base) or {}, function(a)
+            return Budget.eachPath(j, "o" .. base, base, function(a)
                 if not UE.alive(a) then return end
                 local comp = UE.TryGet(a, "AC_MeshSkin")
                 local loc = nil
@@ -538,7 +541,7 @@ function newScanJob(full)
     end
     local function places(cls, stateOf, slot, last)
         Budget.add(job, function(j)
-            return Budget.each(j, "p" .. cls, UE.findAll(cls) or {}, function(a)
+            return Budget.eachPath(j, "p" .. cls, cls, function(a)
                 if not UE.alive(a) then return end
                 local loc, rot = nil, nil
                 pcall(function()

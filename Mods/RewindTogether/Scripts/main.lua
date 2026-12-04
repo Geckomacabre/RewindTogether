@@ -494,9 +494,16 @@ local function buildPhases()
     -- a frame leaves (sched.lua FILL PHASES) - only with budget.lua there:
     -- without it, each of these does its whole pass at every call.
     local slicing = pcall(require, "budget")
-    local FILL = { ["World.tickHost"] = true, ["SkinSync.tickHost"] = true, ["NpcSync.tickHost"] = true,
-                   ["Thrown.tick"] = true, ["Replication.sweep"] = true, ["Reconcile.tickGuest"] = true,
-                   ["Chan.pump"] = true }
+    -- Each fill phase with what says it has a job open: idle, it is not run.
+    local function busy(mod, fn)
+        return function()
+            local ok, m = pcall(require, mod)
+            return ok and type(m) == "table" and type(m[fn]) == "function" and m[fn]() == true
+        end
+    end
+    local FILL = { ["World.tickHost"] = busy("worldsync", "busy"), ["SkinSync.tickHost"] = busy("skinsync", "busy"),
+                   ["Thrown.tick"] = busy("thrown", "busy"), ["Replication.sweep"] = busy("replication", "busy"),
+                   ["Reconcile.tickGuest"] = busy("reconcile", "busy"), ["Chan.pump"] = busy("rpcchan", "hasWork") }
     local function add(name, every, fn, when) S:add(name, every, fn, when, slicing and FILL[name] or nil) end
     -- A phase of a module another 1.9.7 branch brings (tapeart, reconcile,
     -- questmarks, doors, ...): in its place in the order already, a no-op

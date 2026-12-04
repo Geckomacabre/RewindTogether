@@ -199,18 +199,24 @@ local function objectPath(o)
     return full:match("^%S+%s+(.+)$")
 end
 
+--- An array element as an object. MEASURED (live, 4 Dec 2026, 1.9.7): a
+--- weather actor array's elements are objects already, and `e:get()` on one
+--- took ~1 ms each (a failed function lookup) - eleven of them were most of
+--- the sky's 11-13 ms. Valid as it is: used as it is; :get() only for a
+--- wrapper (a hook's parameter, an out-param list).
+local unwrap = UE.unwrap
+World._unwrap = unwrap
+
+local weatherNow      -- below
+
 local function componentsOf(actor, cls)
     local out = {}
     if not (UE.valid(actor) and UE.valid(cls)) then return out end
     pcall(function()
         local arr = actor:K2_GetComponentsByClass(cls)
         for i = 1, #arr do
-            local c = arr[i]
-            if type(c) == "userdata" and c.get then
-                local ok, v = pcall(function() return c:get() end)
-                if ok then c = v end
-            end
-            if UE.valid(c) then out[#out + 1] = c end
+            local c = unwrap(arr[i])
+            if c then out[#out + 1] = c end
         end
     end)
     return out
@@ -260,12 +266,8 @@ local function skyActors(weather)
         pcall(function()
             local arr = weather[k]
             for i = 1, #arr do
-                local a = arr[i]
-                if type(a) == "userdata" and a.get then
-                    local ok, v = pcall(function() return a:get() end)
-                    if ok then a = v end
-                end
-                if UE.valid(a) then actors[#actors + 1] = a end
+                local a = unwrap(arr[i])
+                if a then actors[#actors + 1] = a end
             end
         end)
     end
@@ -442,25 +444,45 @@ end
     is sent is the same, a few frames later.
 ]]
 local skyJob, worldJob = nil, nil
+
+-- The weather by its path (one find a session, then StaticFindObject), not
+-- a class search at every step.
+local weatherPath = nil
+weatherNow = function()
+    if weatherPath then
+        local w = StaticFindObject(weatherPath)
+        if UE.alive(w) then return w end
+        weatherPath = nil
+    end
+    local w = UE.findFirst("WeatherSystem_C")
+    if UE.alive(w) then weatherPath = objectPath(w) end
+    return w
+end
+
+--- Fill phase (sched.lua): only while a job is on.
+function World.busy() return skyJob ~= nil or worldJob ~= nil end
 local WORLD_US = 1000
 
 local function newSkyJob()
     local job = Budget.job()
     Budget.add(job, function(j) skyParams(j.acc) end)
     Budget.add(job, function(j)
-        local weather = UE.findFirst("WeatherSystem_C")
+        local weather = weatherNow()
         if not UE.alive(weather) then j.noWeather = true return end
         j.lights = {}
-        -- One step per actor, each finding the weather and its list again.
-        for k = 1, #skyActors(weather) do
-            Budget.add(j, function(jj)
-                local w = UE.findFirst("WeatherSystem_C")
-                local a = UE.alive(w) and skyActors(w)[k] or nil
-                if a then skyLightsOf(a, jj.lights) end
-            end)
+        -- The actors listed once (their paths: nothing held across frames),
+        -- then one step each, found again by path (StaticFindObject, ~0.05 ms).
+        for _, a in ipairs(skyActors(weather)) do
+            local path = objectPath(a)
+            if path then
+                Budget.add(j, function(jj)
+                    local o = StaticFindObject(path)
+                    if UE.valid(o) then skyLightsOf(o, jj.lights) end
+                end)
+            end
         end
         Budget.add(j, function(jj)
-            local w = UE.findFirst("WeatherSystem_C")
+            local w = weatherNow()
             jj.acc.g = table.concat(jj.lights, ";")
             if UE.alive(w) then skyRest(w, jj.acc) end
         end)

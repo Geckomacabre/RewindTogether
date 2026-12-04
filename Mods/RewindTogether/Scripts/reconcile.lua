@@ -43,6 +43,7 @@ local EXEMPT     = { videotape_FullDetail_C = true }
 local function exempt(cls) return cls == nil or EXEMPT[cls] or cls:find("Money", 1, true) ~= nil end
 
 local cursor, nextLook = 1, 0
+local cut = false            -- the last look stopped inside its slice
 local suspect = {}           -- path -> { kind = "far" | "held" | "own", n = looks }
 local hiddenByUs = {}        -- path -> kind (shown again when that no longer holds)
 local said = {}
@@ -161,11 +162,16 @@ function Reconcile.tickGuest(now)
         if over() then break end
     end
     cursor = i
-    if i <= last then nextLook = now end          -- the rest of this slice next tick
+    cut = i <= last
+    if cut then nextLook = now end                -- the rest of this slice next tick
     stats.looks = stats.looks + 1
 end
 
+--- Fill phase (sched.lua): only while a slice is open.
+function Reconcile.busy() return cut end
+
 function Reconcile.reset()
+    cut = false
     cursor, nextLook, suspect, hiddenByUs, said = 1, 0, {}, {}, {}
 end
 

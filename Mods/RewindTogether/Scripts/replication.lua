@@ -467,6 +467,28 @@ function Replication.isActive() return active end
 
 --- Round-robin slice of the full sweep. Cheap enough to call every few
 --- seconds without the player noticing.
+local pending = nil           -- the rest of a cut-short chunk, by path
+
+--- One actor of a sweep: 1 if it was patched.
+local function sweepOne(actor, want, isPawn, hasChild)
+    -- valid, not alive, for the cheap reads: this frame's list (or just
+    -- found by path). alive (four engine calls) only before anything is written.
+    if not UE.valid(actor) then return 0 end
+    if hasChild and isChildActor(actor) then
+        unreplicateChild(actor, want)
+    elseif needsPatch(actor, isPawn) and UE.alive(actor) then
+        if isChildActor(actor) then
+            -- One that appeared since the class was first looked at.
+            childClasses[want] = true
+            unreplicateChild(actor, want)
+        else
+            if not hasChild then patchClassOnce(actor, want, isPawn) end
+            if patchInstance(actor, isPawn) then return 1 end
+        end
+    end
+    return 0
+end
+
 function Replication.sweep()
     if not cfg or not active then return 0 end
 
@@ -504,6 +526,20 @@ function Replication.sweep()
     -- next goes on from that actor; sweepAll, the full pass, has no share.
     local over = sweepingAll and function() return false end or Budget.over(SWEEP_US)
     sweepCut, sweptAt = false, os.clock()
+    -- A chunk the last call's share cut short: its actors by path, first.
+    if pending then
+        local pd, n, k0 = pending, 0, pending.i
+        while pd.i <= #pd.paths do
+            if pd.i > k0 and over() then break end
+            local a = StaticFindObject(pd.paths[pd.i])
+            pd.i = pd.i + 1
+            if UE.valid(a) then n = n + sweepOne(a, pd.want, pd.isPawn, pd.hasChild) end
+        end
+        if n > 0 and not sweepingAll then Replication._hostPatched(pd.want, n) end
+        if pd.i <= #pd.paths then sweepCut = true return n end
+        pending = nil
+        if not sweepingAll then return n end
+    end
     if sweepCursor > #classes then sweepCursor, sweepOffset = 1, 0 end
     for _ = 1, math.min(CLASSES_PER_SWEEP, #classes) do
         local want = classes[sweepCursor]
@@ -534,34 +570,25 @@ function Replication.sweep()
             local stopped = nil
             for i = first, last do
                 if i > first and over() then stopped = i - 1 break end
-                local actor = list[i]
-                -- valid, not alive, for the cheap reads: this frame's list.
-                -- alive (four engine calls) only before anything is written.
-                if UE.valid(actor) then
-                    if hasChild and isChildActor(actor) then
-                        unreplicateChild(actor, want)
-                    elseif needsPatch(actor, isPawn) and UE.alive(actor) then
-                        if isChildActor(actor) then
-                            -- One that appeared since the class was first looked at.
-                            childClasses[want] = true
-                            unreplicateChild(actor, want)
-                        else
-                            if not hasChild then patchClassOnce(actor, want, isPawn) end
-                            if patchInstance(actor, isPawn) then
-                                patched = patched + 1
-                                patchedHere = patchedHere + 1
-                            end
-                        end
-                    end
-                end
+                local n = sweepOne(list[i], want, isPawn, hasChild)
+                patched, patchedHere = patched + n, patchedHere + n
             end
-            -- Where the next call goes on: the next chunk, or here if the
-            -- frame's share ran out first.
-            local upto = stopped or last
-            if upto >= #list then
+            -- The rest of the chunk, if the share ran out first, by PATH: the
+            -- next calls find those actors by name (~26 us each) instead of
+            -- listing the class again (0.1 ms + 3.5 us an actor, measured
+            -- live) - a call that re-listed spent its whole share on that.
+            if stopped then
+                local paths = {}
+                for k = stopped + 1, last do
+                    local p = UE.pathOf(list[k])
+                    if p then paths[#paths + 1] = p end
+                end
+                pending = { want = want, isPawn = isPawn, hasChild = hasChild, paths = paths, i = 1 }
+            end
+            if last >= #list then
                 sweepCursor, sweepOffset = sweepCursor % #classes + 1, 0
             else
-                sweepOffset = upto
+                sweepOffset = last
             end
             if patchedHere > 0 and not sweepingAll then Replication._hostPatched(want, patchedHere) end
             if stopped then sweepCut = true break end
@@ -766,7 +793,9 @@ function Replication.tickHost(now)
     hostNextBurst = now + BURST_EVERY
     Replication.sweep()
     -- A burst is counted in whole classes: one cut short goes on next call.
-    if sweepCut then hostNextBurst = now else hostBurst = hostBurst - 1 end
+    -- (Mid-class - a chunk's rest pending, or more chunks of it to go - is
+    -- not a class done.)
+    if sweepCut or sweepOffset ~= 0 then hostNextBurst = now else hostBurst = hostBurst - 1 end
     if hostBurst <= 0 and next(hostByClass) then
         local parts = {}
         for c, n in pairs(hostByClass) do parts[#parts + 1] = ("%s %d"):format(c, n) end
@@ -777,6 +806,9 @@ function Replication.tickHost(now)
 end
 
 function Replication._burstLeft() return hostBurst end
+
+--- Fill phase (sched.lua): only while a sweep its share cut short is open.
+function Replication.busy() return sweepCut end
 
 function Replication._hostPatched(want, n)
     hostByClass[want] = (hostByClass[want] or 0) + n
@@ -789,6 +821,7 @@ function Replication._hostPatched(want, n)
 end
 
 function Replication._resetHostState()
+    pending, sweepCut = nil, false
     hostBurst, hostNextBurst, hostByClass, hostBurstWhy, hintNext, hostAutoNext = 0, 0, {}, nil, 0, 0
 end
 

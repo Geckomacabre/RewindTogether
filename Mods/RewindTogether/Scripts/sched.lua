@@ -147,7 +147,11 @@ function Sched:_fill(now, t0, budget)
         if budget - (clock() - t0) < FILL_MIN then break end
         local p = list[self.fillCursor]
         self.fillCursor = self.fillCursor % n + 1
-        if p.fill and (not p.when or p.when()) then
+        -- A fill phase runs here only while it has a job open (its fill
+        -- predicate): one with nothing to do costs nothing. MEASURED (live,
+        -- 4 Dec 2026, 1.9.7 first cut): every fill phase ran every frame,
+        -- busy or not - Replication.sweep did a sweep at 118 Hz.
+        if p.fill and (p.fill == true or p.fill()) and (not p.when or p.when()) then
             if self.onPhase then self.onPhase(p.name) end
             p.fn(now)
             ran = ran + 1

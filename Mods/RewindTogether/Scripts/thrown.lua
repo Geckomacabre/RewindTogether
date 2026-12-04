@@ -433,6 +433,9 @@ function Thrown.report()
         :format(math.max(count, 0), stats.boxes or 0, stats.followed, stats.looseSent, stats.loosePasses, stats.looseOn, stats.looseOff) }
 end
 
+--- Fill phase (sched.lua): only while a box round is open.
+function Thrown.busy() return boxCursor ~= 0 end
+
 function Thrown.reset()
     falling, count, nextFollow, nextBoxes, boxCursor = {}, 0, 0, 0, 0
     looseDirty = false

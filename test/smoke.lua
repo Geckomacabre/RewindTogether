@@ -10558,8 +10558,7 @@ end
         -- The host's sweep over a class of N tapes.
         local Rep = require("replication")
         local list = tapes(N, function(i)
-            return { __bench = true, bReplicates = true, bReplicateMovement = true,
-                     GetFullName = function() return "videotape_C /Game/Bench.tape" .. i end }
+            return H.obj("videotape_C", { __bench = true, bReplicates = true, bReplicateMovement = true })
         end)
         lists["BenchTape_C"] = list
         Rep.init({ ReplicatedClasses = { "BenchTape" }, PropNetUpdateFrequency = 10, PawnNetUpdateFrequency = 30 })
@@ -10694,6 +10693,103 @@ end
                   pWorst, pWhole, pCalls),
               pWorst <= LIMIT and inOrder, table.concat(got, ","))
         Chan.on("benchmsg", nil)
+    end
+
+    -- THE FRAME, AS SCHEDULED (sched.lua), with listings charged. MEASURED
+    -- (live, 4 Dec 2026, 1.9.7 first cut: 157 ms/s, 1714 frames of 8 ms or
+    -- more): the fill phases ran every frame busy or not, and the sky read
+    -- called :get() on objects (~1 ms each, ue.lua UE.unwrap). Here the real
+    -- scheduler runs the sliced phases at 118 frames a second for 10 s with
+    -- 300 and 1000 tapes and shelves; findAll costs what it cost live (0.1 ms
+    -- + 3.5 us an actor, once a frame per class - the frame cache), findFirst
+    -- 0.12 ms - then 2 ms flat for each, the pessimistic case.
+    for _, model in ipairs({ "live", "2ms" }) do
+        for _, N in ipairs({ 300, 1000 }) do
+            local Rep = require("replication")
+            local SkinSync = require("skinsync")
+            local World = require("worldsync")
+            local Sched = require("sched")
+            local tapesN = tapes(N, function(i)
+                return H.obj("videotape_C", { __bench = true, bReplicates = true, bReplicateMovement = true })
+            end)
+            local shelvesN = tapes(N, function(i)
+                return H.obj("Shelve_C", { __bench = true,
+                    AC_MeshSkin = H.obj("AC_MeshSkin_C", { __isActor = false, __bench = true,
+                        ["Current Mesh Use"] = i % 4, ["Current Skin Use"] = 1 }),
+                    K2_GetActorLocation = function() return { X = i * 10, Y = 0, Z = 0 } end })
+            end)
+            lists["BenchTape_C"], lists["Shelve_C"] = tapesN, shelvesN
+            local listed = {}
+            local findAllBase = UE.findAll
+            UE.findAll = function(c)
+                local l = findAllBase(c)
+                if not listed[c] then
+                    listed[c] = true
+                    work = work + (model == "live" and (100 + 3.5 * #(l or {})) or 2000)
+                end
+                return l
+            end
+            local findFirstWas = UE.findFirst
+            UE.findFirst = function(c)
+                if not listed["F:" .. c] then
+                    listed["F:" .. c] = true
+                    work = work + (model == "live" and 120 or 2000)
+                end
+                return findFirstWas(c)
+            end
+            UE.IsServer, UE.IsClient = function() return true end, function() return false end
+            Rep.init({ ReplicatedClasses = { "BenchTape" }, PropNetUpdateFrequency = 10, PawnNetUpdateFrequency = 30 })
+            Rep.setActive(true)
+            SkinSync.reset() World.reset()
+            local S = Sched.new({ budget = 0.001, clock = function() return work / 1e6 end })
+            local function fill(fn) return function() return fn() == true end end
+            local per = {}
+            local function timed(name, fn)
+                return function(now)
+                    local t0 = work
+                    fn(now)
+                    local e = per[name] or { us = 0, n = 0 }
+                    e.us, e.n = e.us + (work - t0), e.n + 1
+                    per[name] = e
+                end
+            end
+            S:add("World.tickHost", 0.1, timed("World", function(now) World.tickHost(now) end), nil, fill(World.busy))
+            S:add("SkinSync.tickHost", 0.1, timed("SkinSync", function(now) SkinSync.tickHost(now) end), nil, fill(SkinSync.busy))
+            S:add("Replication.sweep", 0.5, timed("sweep", function() Rep.sweep() end), nil, fill(Rep.busy))
+            S:add("Replication.tickHost", 0.1, timed("Rep.tickHost", function(now) Rep.tickHost(now) end))
+            local now, frames, worst, total, over2 = 5e4, 118 * 10, 0, 0, 0
+            bounded, seen = true, {}
+            local wasClock = os.clock
+            os.clock = function() return now end
+            for _ = 1, frames do
+                local f0 = work
+                listed = {}
+                UE.endFrame() UE.beginFrame()
+                S:frame(now)
+                local d = work - f0
+                worst, total = math.max(worst, d), total + d
+                if d >= 2000 then over2 = over2 + 1 end
+                now = now + 1 / 118
+            end
+            os.clock = wasClock
+            local msPerS = total / 1000 / 10
+            local parts = {}
+            for k, e in pairs(per) do parts[#parts + 1] = ("%s %.1f ms/s (x%d)"):format(k, e.us / 1000 / 10, e.n) end
+            table.sort(parts)
+            print("         by phase: " .. table.concat(parts, ", ") .. (" | frames %d, total %.0f ms, work %.0f"):format(frames, total / 1000, work))
+            local reached = count(tapesN)
+            check(("scheduled frames (%s listings), %d tapes + %d shelves: the dearest frame %.2f ms, %.1f ms/s, %d frame(s) of 2 ms or more; sweep reached %d"):format(
+                      model, N, N, worst / 1000, msPerS, over2, reached),
+                  -- A frame that lists a class pays the listing (live: 0.1 ms
+                  -- + 3.5 us an actor, 3.6 ms for 1000): no frame more than
+                  -- 2 ms or one listing and a little, whichever is more.
+                  (model ~= "live" or (worst < math.max(2000, 100 + 3.5 * N + 300) and msPerS <= 45)) and reached == N,
+                  ("worst %d us, %.1f ms/s, %d over 2 ms"):format(worst, msPerS, over2))
+            Rep.setActive(false) Rep.init(require("config")) Rep._resetHostState()
+            SkinSync.reset() World.reset()
+            UE.findAll, UE.findFirst = findAllBase, findFirstWas
+            lists["BenchTape_C"], lists["Shelve_C"] = nil, nil
+        end
     end
 
     UE.TryGet, UE.findAll, UE.IsServer, UE.IsClient = was.TryGet, was.findAll, was.IsServer, was.IsClient

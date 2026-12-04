@@ -1489,11 +1489,7 @@ local function replicateTableMoney(co)
     local list = {}
     pcall(function()
         for i = 1, #arr do
-            local m = arr[i]
-            if type(m) == "userdata" and m.get then
-                local ok, v = pcall(function() return m:get() end)
-                if ok then m = v end
-            end
+            local m = UE.unwrap(arr[i])          -- not m:get(): ~1 ms on an object (ue.lua)
             if UE.alive(m) then list[#list + 1] = m end
         end
     end)
@@ -1672,12 +1668,8 @@ local function children(panel)
     if kids == nil then return out end
     pcall(function()
         for i = 1, #kids do
-            local c = kids[i]
-            if type(c) == "userdata" and c.get then
-                local ok, v = pcall(function() return c:get() end)
-                if ok then c = v end
-            end
-            if UE.valid(c) then out[#out + 1] = c end
+            local c = UE.unwrap(kids[i])         -- not c:get(): ~1 ms on an object (ue.lua)
+            if c then out[#out + 1] = c end
         end
     end)
     return out
@@ -2086,8 +2078,7 @@ local function carriedFurniture(pawn)
     local item = nil
     pcall(function()
         if #inv > 0 then
-            item = inv[1]
-            if type(item) == "userdata" and item.get then item = item:get() end
+            item = UE.unwrap(inv[1])             -- not item:get(): ~1 ms on an object (ue.lua)
         end
     end)
     return UE.alive(item) and item or nil

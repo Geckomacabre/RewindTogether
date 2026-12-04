@@ -33,12 +33,42 @@ function Budget.over(us)
     local t0, limit = Budget.now(), us or Budget.US
     -- One budget with the per-frame scheduler (sched.lua): never more than
     -- what is left of this frame, with a small floor so a job always moves.
-    if not us and not clockFn then
+    -- (Every caller's own share is capped too: a fill phase's job given 1 ms
+    -- with 0.3 ms of the frame left takes 0.3.)
+    if not clockFn then
         local okS, Sched = pcall(require, "sched")
         local left = okS and Sched.frameLeftUs and Sched.frameLeftUs() or nil
         if left then limit = math.max(200, math.min(limit, left)) end
     end
-    return function() return Budget.now() - t0 >= limit end
+    return function() --- Budget.each over a class's actors by PATH: the class is listed once (its
+--- paths kept: strings, safe across frames), and each later call finds its
+--- actors by path (StaticFindObject, ~26 us) instead of listing the class
+--- again. MEASURED (live, 4 Dec 2026, 1.9.7): listing costs 0.1 ms + 3.5 us an
+--- actor; a job that listed at every call spent its share on that and moved
+--- one actor a frame, busy every frame. pathOf is ~4 us an actor.
+function Budget.eachPath(job, key, cls, fn, over)
+    local UE = require("ue")
+    local pk = "P:" .. key
+    local paths = job[pk]
+    if not paths then
+        paths = {}
+        for _, a in ipairs(UE.findAll(cls) or {}) do
+            local p = UE.pathOf(a)
+            if p then paths[#paths + 1] = p end
+        end
+        if #paths == 0 then return nil end
+        job[pk] = paths
+        return "again"          -- the listing's call; the actors from the next
+    end
+    local r = Budget.each(job, key, paths, function(path)
+        local a = StaticFindObject(path)
+        if UE.valid(a) then fn(a) end
+    end, over)
+    if r == nil then job[pk] = nil end
+    return r
+end
+
+return Budget.now() - t0 >= limit end
 end
 
 --- A job of steps. Each step is called as step(job); it returns "again" to

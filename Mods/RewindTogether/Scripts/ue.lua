@@ -42,6 +42,21 @@ local function valid(o)
 end
 UE.valid = valid
 
+--- An array element (or a parameter) as an object. MEASURED (live, 4 Dec
+--- 2026, 1.9.7): the elements of an actor array property are objects
+--- already, and `e:get()` on one costs ~1 ms (a failed function lookup on
+--- the object) - `e.get` is not nil on an object either, so testing it does
+--- not help. Valid as it is: used as it is (~2 us); :get() only otherwise
+--- (a hook's parameter, a ForEach element).
+function UE.unwrap(e)
+    if valid(e) then return e end
+    if type(e) == "userdata" then
+        local ok, v = pcall(function() return e:get() end)
+        if ok and valid(v) then return v end
+    end
+    return nil
+end
+
 --- Is this object safe to CALL INTO, as opposed to merely present?
 ---
 --- valid() answers "is there a UObject at this address". That is a weaker
