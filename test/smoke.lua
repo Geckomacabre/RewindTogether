@@ -10586,9 +10586,17 @@ GI.machine = function() return { at = { X = 300, Y = 0, Z = 90 }, obj = H.obj("S
 gPawn["Object Hold"] = nil                     -- into the machine
 Conc.tickGuest(102)
 check("nothing is sent while the guest is still at the machine", #S.sends == 0, #S.sends)
+-- The host still says what it held before: half full, no flavour.
+Conc._onConc({ n = "0", k = "0", h = "1", h1 = "7;2;0.600;0", a = "0" })
 hostCup["Fill Percentage Alpha"], hostCup.Flavour = 1.02, 2
+gPawn["Object Hold"] = hostCup                 -- back in hand, full, cherry - the machine not yet left
+gPawn["AttachObject Socket"] = H.obj("SceneComponent", { __isActor = false, GetNumChildrenComponents = function() return 1 end,
+    GetChildComponent = function() return H.obj("StaticMeshComponent", { __isActor = false, GetOwner = function() return hostCup end }) end })
+Conc.tickGuest(102.6)
+check("back in hand before the guest is up, the host's older word does not empty the cup again",
+      math.abs(hostCup["Fill Percentage Alpha"] - 1.02) < 0.001 and hostCup.Flavour == 2 and #S.sends == 0,
+      ("fill %s flavour %s sent %d"):format(tostring(hostCup["Fill Percentage Alpha"]), tostring(hostCup.Flavour), #S.sends))
 GI.machine = function() return nil end
-gPawn["Object Hold"] = hostCup                 -- back in hand, full, cherry
 Conc.tickGuest(103)
 local s2 = S.sends[1]
 check("back in the guest's hands, the host's cup is topped up (pitch 180 + flavour 2), not put away",
@@ -10614,19 +10622,25 @@ Chan.isReady = function() return true end
 local wire = nil
 Chan.broadcast = function(t, f) if t == "conc" then wire = f end return 1 end
 local staff = H.obj("AI_Employee_Character_C", {})
-S.list = { SlushCup_C = { cup(3, 1.0, 5, { X = 500, Y = 0, Z = 120 }, staff) } }
+-- The machine's own two cups are child actors attached to it: not anybody's.
+local machineCup = cup(3, 0.0, 0, { X = 320, Y = 0, Z = 110 }, H.obj("SlushMachine_C", {}))
+S.list = { SlushCup_C = { machineCup, cup(3, 1.0, 5, { X = 500, Y = 0, Z = 120 }, staff) } }
 Conc.tickHost(5000)
 check("the host sends the slushie in a staff member's hands, with its flavour",
       wire ~= nil and wire.a == "1" and wire.a1 == "2;500,0,120;1.000;5", wire and tostring(wire.a1) or "nothing sent")
 guest()
 local staffHere = H.obj("AI_Employee_Character_C", {})
 local theirs = cup(1, 0.0, 0, { X = 620, Y = 0, Z = 120 }, staffHere)     -- walked on a little
-S.list = { SlushCup_C = { theirs } }
+local machineCupHere = cup(1, 0.0, 0, { X = 320, Y = 0, Z = 110 }, H.obj("SlushMachine_C", {}))
+S.list = { SlushCup_C = { machineCupHere, theirs } }
 if wire then Conc._onConc(wire) end
 Conc.tickGuest(110)
 check("the guest's copy in the staff member's hands is full and the customer's flavour (5), not uncoloured",
       math.abs(theirs["Fill Percentage Alpha"] - 1.0) < 0.001 and theirs.Flavour == 5,
       ("fill %s flavour %s"):format(tostring(theirs["Fill Percentage Alpha"]), tostring(theirs.Flavour)))
+check("the machine's own cups stay as they are (not filled, not counted as a staff member's)",
+      machineCupHere["Fill Percentage Alpha"] == 0.0 and machineCupHere.Flavour == 0,
+      ("fill %s flavour %s"):format(tostring(machineCupHere["Fill Percentage Alpha"]), tostring(machineCupHere.Flavour)))
 
 -- 4. What the host or a staff member does at the machine, on the guest's copy (mirror.lua).
 host()

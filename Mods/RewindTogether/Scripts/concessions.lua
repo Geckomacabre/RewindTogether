@@ -151,6 +151,17 @@ end
 
 local function roleOf(actor) return tonumber(UE.TryGet(actor, "Role")) end
 
+--- A product in a staff member's or customer's hands: attached, but not to a
+--- player and not to a machine (the slushie machine has two cups of its own
+--- as child actors, attached to it).
+local function inOthersHands(item)
+    local parent = nil
+    pcall(function() parent = item:GetAttachParentActor() end)
+    if not UE.valid(parent) then return false end
+    local cls = UE.ClassNameOf(parent) or ""
+    return cls ~= "Player_Character_C" and not MACHINES[cls] and UE.TryGet(item, "Stocked in Machine") ~= true
+end
+
 local function machineNear(cls, loc)
     local best, bestD = nil, NEAR
     for _, m in ipairs(UE.findAll(cls) or {}) do
@@ -262,11 +273,9 @@ function Conc.tickHost(now)
     local a = 0
     for cls, p in pairs(PRODUCTS) do
         for _, item in ipairs(UE.findAll(cls) or {}) do
-            if UE.alive(item) and attached(item) then
-                local parent = nil
-                pcall(function() parent = item:GetAttachParentActor() end)
+            if UE.alive(item) and inOthersHands(item) then
                 local at, d = placeOf(item), describe(item)
-                if at and d and UE.ClassNameOf(parent) ~= "Player_Character_C" then
+                if at and d then
                     a = a + 1
                     fields["a" .. a] = ("%d;%.0f,%.0f,%.0f;%.3f;%d"):format(p.kind, at.X, at.Y, at.Z, d.fill, d.flavour)
                     -- Not its place: a staff member walking is not news.
@@ -466,11 +475,9 @@ local function onConc(fields)
         if p then
             local at, best, bestD = { X = tonumber(x), Y = tonumber(y), Z = tonumber(z) }, nil, HELD_NEAR
             for _, item in ipairs(UE.findAll(p.cls) or {}) do
-                if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and attached(item) then
-                    local parent = nil
-                    pcall(function() parent = item:GetAttachParentActor() end)
-                    local d = UE.ClassNameOf(parent) ~= "Player_Character_C" and distance(placeOf(item), at) or nil
-                    if d and d < bestD then best, bestD = item, d end
+                if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and inOthersHands(item) then
+                    local d = distance(placeOf(item), at)
+                    if d < bestD then best, bestD = item, d end
                 end
             end
             if best then
@@ -497,9 +504,12 @@ local function showHeld()
         local item = UE.alive(pawn) and heldBy(pawn) or nil
         local p = item and roleOf(item) ~= ROLE_AUTHORITY and PRODUCTS[UE.ClassNameOf(item) or ""] or nil
         local key = nil
-        if p and refilling then pcall(function() key = item:GetFullName() end) end
+        if p and (refilling or (hostHeld and hostHeld.away)) then pcall(function() key = item:GetFullName() end) end
         local d = p and described[playerIdOf(pawn) or -1] or nil
-        if p and refilling and key == refilling.key and guestNow < refilling.untilAt
+        if p and hostHeld and hostHeld.away and key == hostHeld.key then
+            -- Back from this guest's machine, not yet told to the host
+            -- (checkHands): the host's word is older than what it shows.
+        elseif p and refilling and key == refilling.key and guestNow < refilling.untilAt
                 and not (d and d.kind == p.kind and math.abs(d.fill - (tonumber(UE.TryGet(item, FILL)) or 0)) < 0.01
                          and (p.flavour == nil or d.flavour == tonumber(UE.TryGet(item, p.flavour)))) then
             -- This guest's own top-up, on its way to the host: left as it is.
@@ -517,11 +527,9 @@ local function showHeld()
         for _, item in ipairs(UE.findAll(cls) or {}) do
             local key = nil
             pcall(function() key = item:GetFullName() end)
-            if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and attached(item) and not othersHeld[key or ""]
+            if UE.alive(item) and roleOf(item) ~= ROLE_AUTHORITY and inOthersHands(item) and not othersHeld[key or ""]
                     and (tonumber(UE.TryGet(item, FILL)) or 0) < 0.99 then
-                local parent = nil
-                pcall(function() parent = item:GetAttachParentActor() end)
-                if UE.ClassNameOf(parent) ~= "Player_Character_C" and dress(item, p, fullOf(p), nil) then
+                if dress(item, p, fullOf(p), nil) then
                     stats.shown = stats.shown + 1
                 end
             end
