@@ -11114,6 +11114,85 @@ QM.reset()
 end
 
 do
+print("\n-- the picture on a furniture box, on a guest (boxicons.lua) --")
+-- The host's box gets its item's thumbnail on slot 1 through a dynamic
+-- material (MovingBox Init Material); a guest's copy never does.
+local BI = require("boxicons")
+local Chan = require("rpcchan")
+local B = { real = { findAll = UE.findAll, isClient = UE.IsClient, isServer = UE.IsServer, standalone = UE.IsStandalone,
+                     staticFind = UE.staticFind, broadcast = Chan.broadcast },
+            boxes = {}, sent = {}, client = false }
+local TEX = "/Game/VideoStore/UI/Thumbnail/T_Shelf_Wood.T_Shelf_Wood"
+local tex = H.obj("Texture2D", { __isActor = false })
+tex.GetFullName = function() return "Texture2D " .. TEX end
+local function mid(withTex)
+    return H.obj("MaterialInstanceDynamic", { __isActor = false, tex = withTex,
+        K2_GetTextureParameterValue = function(self, n) return self.tex end,
+        SetTextureParameterValue = function(self, n, t)
+            self.param, self.tex = (type(n) == "table" and n.ToString and n:ToString()) or tostring(n), t end })
+end
+local function box(x, y, z, m)
+    local mesh = H.obj("StaticMeshComponent", { __isActor = false, slots = {},
+        SetMaterial = function(self, i, mat) self.slots[i] = mat end })
+    local b = H.obj("MovingBox_C", { at = { X = x, Y = y, Z = z }, ["MovingBox Mesh"] = mesh, ["MovingBox Icone Material"] = m,
+        K2_GetActorLocation = function(self) return self.at end })
+    b["Init Material"] = function(self) self.inits = (self.inits or 0) + 1; self["MovingBox Icone Material"] = mid(nil) end
+    B.boxes[#B.boxes + 1] = b
+    return b
+end
+UE.findAll = function(short)
+    if short == "MovingBox_C" then return B.boxes end
+    return B.real.findAll(short)
+end
+UE.IsClient = function() return B.client end
+UE.IsServer = function() return not B.client end
+UE.IsStandalone = function() return false end
+UE.staticFind = function(path) if path == TEX then return tex end return B.real.staticFind(path) end
+Chan.broadcast = function(t, f) B.sent[#B.sent + 1] = { t = t, f = f } return 1 end
+
+-- HOST: a box holding a shelf (texture on its material) is sent; an empty one is not.
+BI.reset()
+box(512.3, -230.6, 20.2, mid(tex))
+box(900, 900, 20, nil)
+for i = 0, 3 do BI.tickHost(100 + i * 0.02) end
+local last = B.sent[#B.sent]
+check("the host sends a box's place and its picture's path, not an empty box",
+      last ~= nil and last.t == "bxi" and last.f.n == "1" and last.f.e1 == "512;-231;20;" .. TEX,
+      last and (tostring(last.f.n) .. " " .. tostring(last.f.e1)) or "nothing sent")
+local before = #B.sent
+for i = 0, 3 do BI.tickHost(101.5 + i * 0.02) end
+check("... and not again while nothing changed", #B.sent == before)
+for i = 0, 3 do BI.tickHost(112 + i * 0.02) end
+check("... but again after a while, for a guest that just joined", #B.sent == before + 1)
+
+-- GUEST: its copy of the box (a few cm off) gets the picture, the game's way.
+B.client, B.boxes = true, {}
+local gb = box(515, -228, 21, nil)
+local far = box(2000, 2000, 20, nil)
+BI._onIcons(last.f)
+BI.tickGuest(200)
+local m = gb["MovingBox Icone Material"]
+check("a guest's box gets the host's picture: Init Material, 'Icone' set, slot 1 given the material",
+      gb.inits == 1 and m ~= nil and m.tex == tex and m.param == "Icone" and gb["MovingBox Mesh"].slots[1] == m,
+      ("inits %s, param %s"):format(tostring(gb.inits), tostring(m and m.param)))
+check("a box nowhere near the host's place is left alone", far.inits == nil and far["MovingBox Mesh"].slots[1] == nil)
+BI.tickGuest(202)
+check("once per box and picture (not again every second)", gb.inits == 1)
+-- A list in parts is applied only when whole.
+BI.reset()
+gb["MovingBox Icone Material"], gb.inits = nil, nil
+BI._onIcons({ s = "7", k = "1", of = "2", n = "1", e1 = last.f.e1 })
+BI.tickGuest(300)
+check("half a list is not applied", gb.inits == nil)
+BI._onIcons({ s = "7", k = "2", of = "2", n = "0" })
+BI.tickGuest(302)
+check("... the whole one is", gb.inits == 1)
+UE.findAll, UE.IsClient, UE.IsServer, UE.IsStandalone = B.real.findAll, B.real.isClient, B.real.isServer, B.real.standalone
+UE.staticFind, Chan.broadcast = B.real.staticFind, B.real.broadcast
+BI.reset()
+end
+
+do
 print("\n-- the doors on a guest: the dealer's back door (mirror.lua) --")
 -- BlackMarket_C opens the back door a crack and knocks (Toggle Door(true, 25),
 -- Knock) on the host only; a door's swing and sounds are its own timer's.
