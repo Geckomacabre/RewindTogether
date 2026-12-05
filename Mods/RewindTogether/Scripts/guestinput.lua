@@ -271,8 +271,12 @@ local function openSkinPicker()
     -- open it on a guest (storeedits.lua), so it is opened after the trace.
     local StoreEdits = require("storeedits")
     local before = StoreEdits.beforeTrace()
+    -- The model list opens while no list is up: a fresh picker, or the one
+    -- emptied by a model pick (_pickerWatch, below).
+    local w = Hud.find()
+    local listUp = w ~= nil and (UE.valid(UE.TryGet(w, "Mesh UI")) or UE.valid(UE.TryGet(w, "Material UI")))
     if Hud.withStandInFor(library, function()
-        if tool == 2 and not (before and before.picker) then GuestInput._openModelList(target, library) end
+        if tool == 2 and not listUp then GuestInput._openModelList(target, library) end
         local accepted = {}
         pawn[trace](pawn, { X = 1.0, Y = 2.0, Z = 2.0 }, reach, 0, accepted)
         UE.releaseOut(accepted)
@@ -2397,6 +2401,45 @@ local function stopRemoteTicks()
 end
 GuestInput._stopRemoteTicks = function() remoteNext = 0 stopRemoteTicks() end   -- tests
 
+--[[
+    THE PICKER AFTER A MODEL PICK. FOUND in the game (4 Dec 2026, 1.9.8 rig):
+    a model picked in a guest's list (UI_SkinMode "Material Selected_Event"
+    @5103, tool 2) broadcasts "Init Set New Mesh"; the HUD's "Init Mesh UI
+    Event" (@0-@241) removes both lists and runs "Refresh Material UI" - the
+    pawn's mesh-tool trace again, which reopens the lists for the new model.
+    On a guest that trace runs outside the stand-in, so nothing opens, and
+    the HUD is left "In Skin UI" with the design-mode keys on: no picker, no
+    Quit button, and no walking (the walk mapping is off in design mode).
+    So when the guest's HUD is in its skin UI with no list up, the picker is
+    opened again the guest's way (openSkinPicker, in the stand-in); if that
+    cannot (looking at nothing now), the HUD's own Quit Skin UI ends design
+    mode, as the X would.
+]]
+local watch = { since = nil, tries = 0 }
+function GuestInput._pickerWatch(now, hud)
+    if now < (watch.nextLook or 0) then return end
+    watch.nextLook = now + 0.1
+    local w = hud or Hud.find()
+    if not w or UE.TryGet(w, "In Skin UI") ~= true
+            or UE.valid(UE.TryGet(w, "Mesh UI")) or UE.valid(UE.TryGet(w, "Material UI")) then
+        watch.since, watch.tries = nil, 0
+        return
+    end
+    -- A shelf title's editor stays up through a model pick (storeedits.lua
+    -- opens it once per picker); it is no list, and quitting closes it too.
+    -- SEEN: with this check here the guest stayed stuck behind that editor.
+    watch.since = watch.since or now
+    if now - watch.since < 0.2 then return end      -- the game's own next tick first
+    if watch.tries < 2 then
+        watch.tries, watch.since = watch.tries + 1, now
+        openSkinPicker()
+        return
+    end
+    UE.TryCall(w, "Quit Skin UI")
+    stats.pickerQuit = (stats.pickerQuit or 0) + 1
+    watch.since, watch.tries = nil, 0
+end
+
 function GuestInput.tickGuest()
     if not UE.IsClient() then
         tillWasOn = false
@@ -2428,6 +2471,7 @@ function GuestInput.tickGuest()
         Log.guard("cash drawer (held)", onDrawer, fields)
     end
     hookSkinPicker(os.clock())
+    Log.guard("design tool picker (guest)", GuestInput._pickerWatch, os.clock())
     -- Presses, from the game's own input events (above); again after a map
     -- load, when the class - and its functions - are new objects.
     if os.clock() >= nextEventHook then

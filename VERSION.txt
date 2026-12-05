@@ -22,10 +22,15 @@ CHANGES IN 1.9.8  -  from a player's report on Nexus, and the Nexus
                      download.
 ------------------------------------------------------
   * Guests see the picture of what is inside a bought furniture box
-    (the shelf on its box), as the host does. (Checks only.)
+    (the shelf on its box), as the host does. SEEN: 4 boxes, the same
+    picture on the host's and the guest's screen.
   * Guests can change a shelf's model with the design tool (B), not
-    only its colour and sign. (Checks only.) If a guest's design tool
+    only its colour and sign. SEEN: a guest's click on a model changed
+    the shelf for host and guest; the lists come back for the new
+    model, and the X quits as before. If a guest's design tool
     misbehaves on a shelf, set Config.GuestModelList = false.
+  * Videos a guest orders: SEEN delivered, and the guest picked up all
+    10 tapes of a bundle from the delivery spot.
   * The release zip no longer has a zip inside it: UE4SS comes unpacked
     in Mods\UE4SS\, so Nexus can scan the download. The launcher
     installs it from there as before, with no download.

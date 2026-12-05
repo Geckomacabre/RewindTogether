@@ -11227,6 +11227,39 @@ check("... and never on another kind of thing (a sign's flow has its own offsets
 end
 
 do
+print("\n-- the design tool after a model pick, on a guest (guestinput.lua) --")
+-- The HUD empties its lists and re-traces outside the stand-in: nothing
+-- reopens and the guest is left in design mode with no picker.
+local GI = require("guestinput")
+local Hud = require("hud")
+local realFind, realClient = Hud.find, UE.IsClient
+local hud = H.obj("UI_Player_Interface_C", { __isActor = false, ["In Skin UI"] = true, quits = 0 })
+hud["Quit Skin UI"] = function(self) self.quits = self.quits + 1; self["In Skin UI"] = false end
+Hud.find = function() return hud end
+UE.IsClient = function() return true end
+local t = 1000
+for i = 1, 40 do t = t + 0.11; GI._pickerWatch(t, hud) end
+check("a guest left in design mode with no list gets out of it (the HUD's own Quit Skin UI)",
+      hud.quits == 1 and hud["In Skin UI"] == false, tostring(hud.quits))
+hud["In Skin UI"], hud.quits = true, 0
+hud["Mesh UI"] = H.obj("UI_SkinMode_C", { __isActor = false })
+for i = 1, 40 do t = t + 0.11; GI._pickerWatch(t, hud) end
+check("... never while a list is up", hud.quits == 0)
+hud["Mesh UI"], hud["In Skin UI"] = nil, false
+for i = 1, 40 do t = t + 0.11; GI._pickerWatch(t, hud) end
+check("... nor outside the design tool", hud.quits == 0)
+-- A shelf title's editor stays up through the pick (storeedits.lua).
+local SE = require("storeedits")
+local realEditing = SE.editing
+SE.editing = function() return true end
+hud["In Skin UI"], hud.quits = true, 0
+for i = 1, 40 do t = t + 0.11; GI._pickerWatch(t, hud) end
+check("... and gets out with a shelf title's editor still up", hud.quits == 1, tostring(hud.quits))
+SE.editing = realEditing
+Hud.find, UE.IsClient = realFind, realClient
+end
+
+do
 print("\n-- the doors on a guest: the dealer's back door (mirror.lua) --")
 -- BlackMarket_C opens the back door a crack and knocks (Toggle Door(true, 25),
 -- Knock) on the host only; a door's swing and sounds are its own timer's.
