@@ -11193,6 +11193,35 @@ BI.reset()
 end
 
 do
+print("\n-- a shelf's model list on a guest (guestinput.lua) --")
+-- Shelve_C Init Mesh Flow stops at Cast<Core_Gamemode_C> on a guest; the
+-- model list is opened by entering the flow past it (@6268).
+local GI = require("guestinput")
+local function cls(path)
+    local c = H.obj("BlueprintGeneratedClass", { __isActor = false })
+    c.GetFullName = function() return "BlueprintGeneratedClass " .. path end
+    return c
+end
+local shelveCls = cls("/Game/VideoStore/asset/prop/shelve/Shelve.Shelve_C")
+local signCls = cls("/Game/VideoStore/asset/prop/sign/TextSign.TextSign_C")
+local function shelf(canChange)
+    local s = H.obj("Shelve_C", { entered = {} })
+    s["Can I change Mesh?"] = function(self, out) out["Enter Mesh Change Mode"] = canChange end
+    s.ExecuteUbergraph_Shelve = function(self, at) self.entered[#self.entered + 1] = at end
+    return s
+end
+local s1 = shelf(true)
+check("a guest's design tool on a shelf opens its model list: the flow entered at @6268",
+      GI._openModelList(s1, shelveCls) == true and #s1.entered == 1 and s1.entered[1] == 6268,
+      tostring(s1.entered[1]))
+local s2 = shelf(false)
+check("... not on a shelf whose model cannot be changed", GI._openModelList(s2, shelveCls) == false and #s2.entered == 0)
+local s3 = shelf(true)
+check("... and never on another kind of thing (a sign's flow has its own offsets)",
+      GI._openModelList(s3, signCls) == false and #s3.entered == 0)
+end
+
+do
 print("\n-- the doors on a guest: the dealer's back door (mirror.lua) --")
 -- BlackMarket_C opens the back door a crack and knocks (Toggle Door(true, 25),
 -- Knock) on the host only; a door's swing and sounds are its own timer's.

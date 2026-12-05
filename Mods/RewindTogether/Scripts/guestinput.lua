@@ -223,6 +223,37 @@ local function flowClass(actor)
     return nil
 end
 
+--[[
+    A SHELF'S MODEL LIST ON A GUEST. REPORTED (Nexus, 4 Dec 2026): "In the
+    design tool, the color and signage of a shelf can be adjusted, but the
+    design itself cannot be changed." Shelve_C "Init Mesh Flow" (bp
+    full-20261203 @6114) starts with Cast<Core_Gamemode_C>(GetGameMode) - null
+    on a guest, so it stops there and its model list (Generate Skin UI(...,
+    2), @6364) never opens; the colour list does (Init Skin Flow has no such
+    cast, and the stand-in answers its UI_Interface_C). So the flow is entered
+    past that cast, at @6268 - a jump target of its own (L6268: GetGameMode ->
+    UI_Interface_C -> Generate Skin UI(true, List of Mesh Thumbnail, ..., self,
+    2)) - inside the stand-in, BEFORE the pawn's trace: the HUD's Show Skin UI
+    makes the model list only while no colour list is up. A pick goes to the
+    host as before (action 8, skinsync.lua: Set new Mesh for tool 2).
+    The offset is this game build's (26584658); Config.GuestModelList = false
+    turns it off.
+]]
+local SHELVE_C        = "/Game/VideoStore/asset/prop/shelve/Shelve.Shelve_C"
+local SHELVE_MODELS   = 6268
+GuestInput._modelLists = 0
+
+function GuestInput._openModelList(target, library)
+    if cfg and cfg.GuestModelList == false then return false end
+    if classPath(library) ~= SHELVE_C then return false end
+    local out = {}
+    pcall(function() target["Can I change Mesh?"](target, out) end)
+    if out["Enter Mesh Change Mode"] == false then return false end
+    local ok = pcall(function() target["ExecuteUbergraph_Shelve"](target, SHELVE_MODELS) end)
+    if ok then GuestInput._modelLists = GuestInput._modelLists + 1 end
+    return ok
+end
+
 local function openSkinPicker()
     local pawn = UE.GetPawn()
     if not UE.alive(pawn) then return end
@@ -239,6 +270,7 @@ local function openSkinPicker()
     local StoreEdits = require("storeedits")
     local before = StoreEdits.beforeTrace()
     if Hud.withStandInFor(library, function()
+        if tool == 2 and not (before and before.picker) then GuestInput._openModelList(target, library) end
         local accepted = {}
         pawn[trace](pawn, { X = 1.0, Y = 2.0, Z = 2.0 }, reach, 0, accepted)
         UE.releaseOut(accepted)

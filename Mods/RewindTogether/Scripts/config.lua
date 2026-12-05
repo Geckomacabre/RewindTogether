@@ -325,6 +325,11 @@ Config.GuestHud = true
 -- off if a guest's HUD misbehaves - everything else keeps working.
 Config.GuestHudDetails = true
 
+-- Guest only: the design tool (B) on a shelf opens its list of models as
+-- well as its colours, as on the host (guestinput.lua, "A SHELF'S MODEL
+-- LIST"). Turn it off if a guest's design tool misbehaves on a shelf.
+Config.GuestModelList = true
+
 -- Guest only: while you carry packed furniture, draw the see-through preview
 -- of where it will land, green or red, as the host sees theirs. The host
 -- tells your game what the furniture looks like; your own game draws it every
