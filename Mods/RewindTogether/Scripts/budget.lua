@@ -40,7 +40,10 @@ function Budget.over(us)
         local left = okS and Sched.frameLeftUs and Sched.frameLeftUs() or nil
         if left then limit = math.max(200, math.min(limit, left)) end
     end
-    return function() --- Budget.each over a class's actors by PATH: the class is listed once (its
+    return function() return Budget.now() - t0 >= limit end
+end
+
+--- Budget.each over a class's actors by PATH: the class is listed once (its
 --- paths kept: strings, safe across frames), and each later call finds its
 --- actors by path (StaticFindObject, ~26 us) instead of listing the class
 --- again. MEASURED (live, 4 Dec 2026, 1.9.7): listing costs 0.1 ms + 3.5 us an
@@ -66,9 +69,6 @@ function Budget.eachPath(job, key, cls, fn, over)
     end, over)
     if r == nil then job[pk] = nil end
     return r
-end
-
-return Budget.now() - t0 >= limit end
 end
 
 --- A job of steps. Each step is called as step(job); it returns "again" to
