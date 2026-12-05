@@ -248,7 +248,9 @@ function GuestInput._openModelList(target, library)
     if classPath(library) ~= SHELVE_C then return false end
     local out = {}
     pcall(function() target["Can I change Mesh?"](target, out) end)
-    if out["Enter Mesh Change Mode"] == false then return false end
+    local can = out["Enter Mesh Change Mode"]
+    UE.releaseOut(out)
+    if can == false then return false end
     local ok = pcall(function() target["ExecuteUbergraph_Shelve"](target, SHELVE_MODELS) end)
     if ok then GuestInput._modelLists = GuestInput._modelLists + 1 end
     return ok

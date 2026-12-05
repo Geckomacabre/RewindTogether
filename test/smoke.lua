@@ -11178,6 +11178,11 @@ check("a guest's box gets the host's picture: Init Material, 'Icone' set, slot 1
 check("a box nowhere near the host's place is left alone", far.inits == nil and far["MovingBox Mesh"].slots[1] == nil)
 BI.tickGuest(202)
 check("once per box and picture (not again every second)", gb.inits == 1)
+-- The real wire: the message through the channel's own encoding.
+local P2P = require("steamp2p")
+local wt, wf = P2P.decode(P2P.encode("bxi", last.f))
+check("a box message survives the channel's encoding (paths with / and .)",
+      wt == "bxi" and wf.e1 == last.f.e1 and wf.n == last.f.n, tostring(wf and wf.e1))
 -- A list in parts is applied only when whole.
 BI.reset()
 gb["MovingBox Icone Material"], gb.inits = nil, nil

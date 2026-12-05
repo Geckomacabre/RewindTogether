@@ -1,5 +1,5 @@
 Rewind Together
-Version: 1.9.7
+Version: 1.9.8
 Built:   2026-12-04
 Game:    Retro Rewind (Steam AppID 3552140), tested on Steam build
          26584658 (the Video Game Rental update and its 11 Nov patch)
@@ -16,6 +16,20 @@ type it, press Enter), or the launcher's Play tab.
 
 You need your own copy of Retro Rewind on Steam. Nothing from the
 game is included here: this is only the mod.
+
+
+CHANGES IN 1.9.8  -  from a player's report on Nexus, and the Nexus
+                     download.
+------------------------------------------------------
+  * Guests see the picture of what is inside a bought furniture box
+    (the shelf on its box), as the host does. (Checks only.)
+  * Guests can change a shelf's model with the design tool (B), not
+    only its colour and sign. (Checks only.) If a guest's design tool
+    misbehaves on a shelf, set Config.GuestModelList = false.
+  * The release zip no longer has a zip inside it: UE4SS comes unpacked
+    in Mods\UE4SS\, so Nexus can scan the download. The launcher
+    installs it from there as before, with no download.
+  * A small fix in the per-frame work spread from 1.9.7.
 
 
 CHANGES IN 1.9.7  -  fixes from a long live session with a friend.

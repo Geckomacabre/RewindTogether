@@ -35,6 +35,8 @@ local Log    = require("log")
 local UE     = require("ue")
 local Chan   = require("rpcchan")
 local Budget = require("budget")
+local Safety = require("safety")
+local Config = require("config")
 
 local BI = {}
 
@@ -49,6 +51,7 @@ local PER_MSG   = 8
 local MAX_BOXES = 96
 local SAME      = 40.0      -- cm: a guest's box this near the host's place is that box
 local US        = 400       -- a host tick's share of the frame
+local OP_APPLY  = "putting the host's picture on a furniture box (boxicons.lua)"
 
 local stats = { sent = 0, received = 0, applied = 0, failed = 0 }
 
@@ -99,7 +102,7 @@ local function hostRound(now)
 end
 
 function BI.tickHost(now)
-    if not UE.IsServer() or UE.IsStandalone() then return end
+    if not UE.IsServer() or UE.IsStandalone() or Config.SyncBoxIcons == false then return end
     if not job then
         if now < nextRound then return end
         nextRound = now + ROUND
@@ -165,7 +168,7 @@ function BI._apply(box, texPath)
 end
 
 function BI.tickGuest(now)
-    if not UE.IsClient() or not want or #want == 0 then return end
+    if not UE.IsClient() or not want or #want == 0 or Config.SyncBoxIcons == false then return end
     if now < nextGuest then return end
     nextGuest = now + 1.0
     local seen = {}
@@ -184,7 +187,8 @@ function BI.tickGuest(now)
                 end
             end
             if best and applied[path] ~= best.tex and (tries[path] or 0) < 5 then
-                if BI._apply(box, best.tex) then
+                local ran, ok = Safety.guard(OP_APPLY, BI._apply, box, best.tex)
+                if ran and ok then
                     applied[path], tries[path] = best.tex, nil
                     stats.applied = stats.applied + 1
                     Log.debug("box icons: %s shows %s", path, best.tex)

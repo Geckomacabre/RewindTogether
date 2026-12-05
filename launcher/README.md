@@ -16,7 +16,7 @@ RewindTogetherLauncher.exe
 Mods\RewindTogether\mod.json
 Mods\RewindTogether\Scripts\*.lua
 Mods\RewindTogether\native\RewindNative.dll
-Mods\UE4SS\UE4SS_v3.0.1-944-g0196ef29.zip      (unmodified, with its LICENSE.txt)
+Mods\UE4SS\UE4SS_v3.0.1-944-g0196ef29\         (the pinned zip unpacked, unmodified, with its LICENSE.txt)
 Extras\                                        (port tools for playing without Steam)
 ```
 

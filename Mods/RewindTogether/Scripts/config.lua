@@ -330,6 +330,10 @@ Config.GuestHudDetails = true
 -- LIST"). Turn it off if a guest's design tool misbehaves on a shelf.
 Config.GuestModelList = true
 
+-- The picture of what is inside a bought furniture box, on guests' copies
+-- of the box too (boxicons.lua). Turn it off if boxes misbehave on a guest.
+Config.SyncBoxIcons = true
+
 -- Guest only: while you carry packed furniture, draw the see-through preview
 -- of where it will land, green or red, as the host sees theirs. The host
 -- tells your game what the furniture looks like; your own game draws it every
