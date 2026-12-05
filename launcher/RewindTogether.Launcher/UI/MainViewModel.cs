@@ -321,7 +321,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         try
         {
             await BackupSavesIfWantedAsync();
-            localZip ??= await Task.Run(() => Ue4ssSetup.FindBundledZip(Path.GetDirectoryName(Environment.ProcessPath)));
+            localZip ??= await Task.Run(() => Ue4ssSetup.FindBundled(Path.GetDirectoryName(Environment.ProcessPath)));
             string zip = localZip ?? Path.Combine(Paths.DownloadsDir, Ue4ssSetup.PinnedFileName);
             List<string> notes = new();
             await RunBusyAsync("Installing UE4SS", async busy =>
@@ -338,7 +338,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     }
                 }
                 busy.Report("Unpacking into the game folder...", null);
-                notes = await Task.Run(() => Ue4ssSetup.InstallFromZip(Game, zip));
+                notes = await Task.Run(() => Ue4ssSetup.Install(Game, zip));
             });
             RefreshInstallState();
             Notify(string.Join(" ", notes), "ok");

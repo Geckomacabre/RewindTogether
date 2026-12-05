@@ -113,4 +113,18 @@ public class BundledUe4ssTests
         File.WriteAllBytes(zip, new byte[1024]);
         Assert.Null(Ue4ssSetup.FindBundledZip(t.Path));
     }
+
+    [Fact]
+    public void A_bundled_folder_with_the_wrong_dlls_is_ignored()
+    {
+        using var t = new TempDir();
+        Assert.Null(Ue4ssSetup.FindBundledFolder(t.Path));
+        string dir = Ue4ssSetup.BundledFolderPath(t.Path);
+        Assert.Equal(Path.Combine(t.Path, "Mods", "UE4SS", "UE4SS_v3.0.1-944-g0196ef29"), dir);
+        Directory.CreateDirectory(Path.Combine(dir, "ue4ss"));
+        File.WriteAllText(Path.Combine(dir, "dwmapi.dll"), "not the proxy");
+        File.WriteAllText(Path.Combine(dir, "ue4ss", "UE4SS.dll"), "not the dll");
+        Assert.Null(Ue4ssSetup.FindBundledFolder(t.Path));
+        Assert.Null(Ue4ssSetup.FindBundled(t.Path));
+    }
 }

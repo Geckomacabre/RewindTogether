@@ -47,6 +47,42 @@ public static class Ue4ssSetup
     /// </summary>
     public static string BundledZipPath(string exeDir) => Path.Combine(exeDir, "Mods", "UE4SS", PinnedFileName);
 
+    /// <summary>
+    /// Release zips from 1.9.8 on carry UE4SS unpacked, not as a zip: Nexus blocks an archive
+    /// inside an archive. Mods\UE4SS\UE4SS_v3.0.1-944-g0196ef29\ holds dwmapi.dll + ue4ss\,
+    /// exactly the pinned zip's files.
+    /// </summary>
+    public const string PinnedFolderName = "UE4SS_v3.0.1-944-g0196ef29";
+
+    /// <summary>sha256 of dwmapi.dll (the proxy) in the pinned zip.</summary>
+    public const string PinnedProxySha256 = "598d95a170389a80ceea52d9fa208dc55fc7a652a5283e440bc19a06bc17f31e";
+
+    public static string BundledFolderPath(string exeDir) => Path.Combine(exeDir, "Mods", "UE4SS", PinnedFolderName);
+
+    /// <summary>The bundled UE4SS to install from: the unpacked folder, else (older release zips) the zip, else null.</summary>
+    public static string? FindBundled(string? exeDir) => FindBundledFolder(exeDir) ?? FindBundledZip(exeDir);
+
+    /// <summary>The bundled UE4SS folder if its UE4SS.dll and dwmapi.dll are exactly the pinned build's, else null.</summary>
+    public static string? FindBundledFolder(string? exeDir)
+    {
+        if (string.IsNullOrWhiteSpace(exeDir)) return null;
+        string dir = BundledFolderPath(exeDir);
+        try
+        {
+            if (!Directory.Exists(dir)) return null;
+            string dll = Path.Combine(dir, "ue4ss", "UE4SS.dll"), proxy = Path.Combine(dir, "dwmapi.dll");
+            if (File.Exists(dll) && File.Exists(proxy)
+                && Hashing.Matches(Hashing.Sha256OfFile(dll), PinnedDllSha256)
+                && Hashing.Matches(Hashing.Sha256OfFile(proxy), PinnedProxySha256)) return dir;
+            Log.Warn($"Ignoring {dir}: it is not the pinned UE4SS build (damaged or replaced download?).");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"Ignoring {dir}: {ex.Message}");
+        }
+        return null;
+    }
+
     /// <summary>The bundled UE4SS zip if it is there and is exactly the pinned file, else null.</summary>
     public static string? FindBundledZip(string? exeDir)
     {
@@ -140,21 +176,41 @@ public static class Ue4ssSetup
         try
         {
             using var zip = ZipFile.OpenRead(zipPath);
-            var names = zip.Entries.Select(e => e.FullName.Replace('\\', '/')).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            bool newLayout = names.Contains("ue4ss/UE4SS.dll");
-            if (!newLayout && names.Contains("UE4SS.dll"))
-                return "This is an older UE4SS release that puts UE4SS.dll next to the game. Rewind Together needs the build " +
-                       $"with a \"ue4ss\" folder ({Ue4ssSetup.PinnedFileName}).";
-            if (!names.Contains("dwmapi.dll"))
-                return "This zip does not contain dwmapi.dll, so it is not a UE4SS release.";
-            if (!newLayout)
-                return "This zip does not contain ue4ss\\UE4SS.dll, so it is not the UE4SS layout Rewind Together needs.";
-            return null;
+            return ValidateNames(zip.Entries.Select(e => e.FullName.Replace('\\', '/')).ToHashSet(StringComparer.OrdinalIgnoreCase));
         }
         catch (InvalidDataException)
         {
             return "The UE4SS download is not a valid zip file. Delete it and try again.";
         }
+    }
+
+    private static string? ValidateNames(HashSet<string> names)
+    {
+        bool newLayout = names.Contains("ue4ss/UE4SS.dll");
+        if (!newLayout && names.Contains("UE4SS.dll"))
+            return "This is an older UE4SS release that puts UE4SS.dll next to the game. Rewind Together needs the build " +
+                   $"with a \"ue4ss\" folder ({Ue4ssSetup.PinnedFileName}).";
+        if (!names.Contains("dwmapi.dll"))
+            return "This zip does not contain dwmapi.dll, so it is not a UE4SS release.";
+        if (!newLayout)
+            return "This zip does not contain ue4ss\\UE4SS.dll, so it is not the UE4SS layout Rewind Together needs.";
+        return null;
+    }
+
+    /// <summary>Installs from a bundled UE4SS folder or a UE4SS zip, whichever `path` is.</summary>
+    public static List<string> Install(GameInstall g, string path) =>
+        Directory.Exists(path) ? InstallFromFolder(g, path) : InstallFromZip(g, path);
+
+    /// <summary>Copies an unpacked UE4SS (the release zip's Mods\UE4SS\&lt;build&gt;\) into Binaries\Win64.</summary>
+    public static List<string> InstallFromFolder(GameInstall g, string dir)
+    {
+        string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Select(f => (Name: Path.GetRelativePath(root, f).Replace('\\', '/'), Src: f))
+            .ToList();
+        string? problem = ValidateNames(files.Select(f => f.Name).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        if (problem != null) throw new ModInstallException(problem.Replace("This zip", "The bundled UE4SS folder"));
+        return InstallFiles(g, files.Select(f => (f.Name, (Action<string>)(dest => File.Copy(f.Src, dest, overwrite: true)))).ToList());
     }
 
     /// <summary>
@@ -165,24 +221,29 @@ public static class Ue4ssSetup
     {
         string? problem = ValidateZip(zipPath);
         if (problem != null) throw new ModInstallException(problem);
+        using var zip = ZipFile.OpenRead(zipPath);
+        return InstallFiles(g, zip.Entries
+            .Where(e => !e.FullName.EndsWith('/') && !e.FullName.EndsWith('\\'))
+            .Select(e => (e.FullName.Replace('\\', '/'), (Action<string>)(dest => e.ExtractToFile(dest, overwrite: true))))
+            .ToList());
+    }
 
+    private static List<string> InstallFiles(GameInstall g, List<(string Name, Action<string> Extract)> files)
+    {
         var notes = new List<string>();
         string win64 = Path.GetFullPath(g.Win64);
-        using var zip = ZipFile.OpenRead(zipPath);
 
         // A running game has dwmapi.dll and UE4SS.dll loaded. Check every file we would overwrite
         // before writing any, so a running game leaves the existing UE4SS untouched.
-        var overwritten = zip.Entries
-            .Where(e => !e.FullName.EndsWith('/') && !KeepIfPresent.Contains(e.FullName.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase))
-            .Select(e => Path.GetFullPath(Path.Combine(win64, e.FullName.Replace('\\', '/'))));
+        var overwritten = files
+            .Where(f => !KeepIfPresent.Contains(f.Name, StringComparer.OrdinalIgnoreCase))
+            .Select(f => Path.GetFullPath(Path.Combine(win64, f.Name)));
         if (FileTransaction.FindFileInUse(overwritten) is { } busy)
             throw new GameFilesLockedException("press Set up again", busy);
 
         int written = 0;
-        foreach (var e in zip.Entries)
+        foreach (var (name, extract) in files)
         {
-            string name = e.FullName.Replace('\\', '/');
-            if (name.EndsWith('/')) continue;
             string dest = Path.GetFullPath(Path.Combine(win64, name));
             if (!dest.StartsWith(win64 + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 throw new ModInstallException("The UE4SS zip contains an unsafe path and was not installed.");
@@ -195,7 +256,7 @@ public static class Ue4ssSetup
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             try
             {
-                e.ExtractToFile(dest, overwrite: true);
+                extract(dest);
             }
             catch (IOException ex) when (FileTransaction.IsInUse(ex))
             {

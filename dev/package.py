@@ -16,10 +16,11 @@ launcher/README.md, "Before a public release"):
 
     RewindTogetherLauncher.exe
     Mods/RewindTogether/mod.json, Scripts/*.lua, native/RewindNative.dll
-    Mods/UE4SS/UE4SS_v<pinned>.zip - the exact UE4SS build the launcher
-    installs, unmodified, plus its LICENSE (MIT). The launcher installs
-    from it with no download; it is fetched once into dist/cache/ and
-    checked against the sha256 pinned in Core/Ue4ssSetup.cs
+    Mods/UE4SS/UE4SS_v<pinned>/ - the exact UE4SS build the launcher
+    installs, unmodified but UNPACKED (Nexus blocks a zip inside a zip),
+    plus its LICENSE (MIT). The launcher installs from it with no
+    download; the zip is fetched once into dist/cache/ and checked
+    against the sha256 pinned in Core/Ue4ssSetup.cs
     README.md, HOW TO PLAY - START HERE.txt, VERSION.txt
     Extras/ - the two port tools the README and the mod's own messages
     name (nobody needs them for Steam joining, so they stay out of sight)
@@ -268,12 +269,22 @@ def main():
             shutil.copy2(os.path.join(MOD, "Scripts", name), os.path.join(target, "Scripts"))
     shutil.copy2(dll, os.path.join(target, "native"))
 
-    # UE4SS, unmodified (the launcher checks its sha256 before installing from it), and its licence.
+    # UE4SS, unmodified, UNPACKED: Nexus blocks an archive inside an archive (its scanner cannot
+    # look inside). The launcher checks UE4SS.dll's and dwmapi.dll's sha256 before installing.
     ue4ss_zip = fetch_ue4ss()
     ue4ss_dir = os.path.join(stage, "Mods", "UE4SS")
-    os.makedirs(ue4ss_dir)
-    shutil.copy2(ue4ss_zip, ue4ss_dir)
+    unpacked = os.path.join(ue4ss_dir, ue4ss_pin()[0][:-len(".zip")])
+    os.makedirs(unpacked)
     with zipfile.ZipFile(ue4ss_zip) as z:
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            dest = os.path.normpath(os.path.join(unpacked, info.filename))
+            if not dest.startswith(unpacked + os.sep):
+                fail("unsafe path in the UE4SS zip: " + info.filename)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(info) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
         with z.open("ue4ss/LICENSE") as src, open(os.path.join(ue4ss_dir, "LICENSE.txt"), "wb") as dst:
             shutil.copyfileobj(src, dst)
 
@@ -293,7 +304,12 @@ def main():
     print(f"staged  {stage}")
     print(f"zip     {zpath}  ({os.path.getsize(zpath):,} bytes)")
     print(f"sha256  {sha256(zpath)}")
-    for rel in ("RewindTogetherLauncher.exe", "Mods/RewindTogether/native/RewindNative.dll", "Mods/UE4SS/" + ue4ss_pin()[0]):
+    with zipfile.ZipFile(zpath) as z:
+        nested = [n for n in z.namelist() if n.lower().endswith((".zip", ".7z", ".rar"))]
+    if nested:
+        fail("an archive inside the release zip (Nexus blocks these): " + ", ".join(nested))
+    for rel in ("RewindTogetherLauncher.exe", "Mods/RewindTogether/native/RewindNative.dll",
+                "Mods/UE4SS/" + ue4ss_pin()[0][:-len(".zip")] + "/ue4ss/UE4SS.dll"):
         print(f"        {rel}  {sha256(os.path.join(stage, rel))[:16]}")
 
 

@@ -403,6 +403,38 @@ public class Ue4ssSetupTests
     }
 
     [Fact]
+    public void Installs_from_an_unpacked_folder_like_from_the_zip()
+    {
+        using var t = new TempDir();
+        var g = Fixtures.FakeGame(t, withUe4ss: false);
+        Fixtures.WriteAt(g.ModsTxt, "Mine : 1");
+        string dir = t.Combine("bundled", Ue4ssSetup.PinnedFolderName);
+        System.IO.Compression.ZipFile.ExtractToDirectory(Ue4ssZip(t), dir);
+
+        var notes = Ue4ssSetup.Install(g, dir);
+
+        Assert.Equal("proxy", File.ReadAllText(g.Ue4ssProxyDll));
+        Assert.Equal("dll", File.ReadAllText(g.Ue4ssDll));
+        Assert.Equal("Mine : 1", File.ReadAllText(g.ModsTxt));
+        Assert.Equal("[Stock]", File.ReadAllText(g.Ue4ssSettings));
+        Assert.True(File.Exists(Path.Combine(g.Ue4ssModsDir, "Keybinds", "Scripts", "main.lua")));
+        Assert.Contains(notes, n => n.Contains("mods.txt"));
+        Assert.Equal(Ue4ssState.Installed, Ue4ssSetup.Detect(g).State);
+    }
+
+    [Fact]
+    public void A_folder_without_the_ue4ss_layout_is_refused()
+    {
+        using var t = new TempDir();
+        var g = Fixtures.FakeGame(t, withUe4ss: false);
+        string dir = t.Combine("bundled");
+        Fixtures.WriteAt(Path.Combine(dir, "dwmapi.dll"), "p");
+        var ex = Assert.Throws<ModInstallException>(() => Ue4ssSetup.Install(g, dir));
+        Assert.Contains("bundled UE4SS folder", ex.Message);
+        Assert.False(File.Exists(g.Ue4ssProxyDll));
+    }
+
+    [Fact]
     public void Old_flat_layout_is_reported()
     {
         using var t = new TempDir();
