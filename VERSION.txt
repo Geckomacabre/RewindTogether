@@ -20,6 +20,11 @@ game is included here: this is only the mod.
 
 CHANGES IN 1.9.9  -  from a live session with a friend.
 ------------------------------------------------------
+  * The move tool works for a guest again. Picking up furniture left
+    the guest with only the grainy edit-mode screen and empty hands for
+    17-28 seconds before the box and the placement preview turned up.
+    Now they appear at once. (Tested in the game: pick up a shelf,
+    preview shown, put down.)
   * A guest is no longer pulled to the register. A click near it - at
     the return desk beside it, on a tape on the counter - used to put
     the guest on the register on the host, and then their own game

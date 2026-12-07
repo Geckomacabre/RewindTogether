@@ -3240,6 +3240,31 @@ local told = nil
 for i = sentBefore + 1, #sentStrings do if sentStrings[i]:find("RT1|me", 1, true) then told = sentStrings[i] end end
 check("and the guest's own game is told to follow", told ~= nil and told:find("till=1", 1, true) ~= nil, tostring(told))
 
+-- REPORTED (6 Dec 2026): "the move mode for guest doesnt work just makes his
+-- screen blurry". The move tool's click packs furniture into a MovingBox_C
+-- the game spawns without replication; it reached the guest only when the
+-- sweep came round (17-28 s). Now what the click put in the guest's hands
+-- is made to replicate at once.
+;(function()
+    local Rep3 = require("replication")
+    local patchWas, eventWas = Rep3.patchActor, seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"]
+    local wasHold, wasTool, wasMode = seller["Object Hold"], seller["Current Tool in hand"], till["Player In Checkout Mode"]
+    local patched = {}
+    Rep3.patchActor = function(a) patched[#patched + 1] = UE.ClassNameOf(a) return true end
+    local box = H.obj("MovingBox_C", {})
+    seller["Current Tool in hand"] = 1
+    till["Player In Checkout Mode"] = false
+    seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"] = function(self) self["Object Hold"] = box end
+    UE.beginFrame()
+    later()
+    upHook(rpcGuestPC, { X = 1700, Y = -2760, Z = 102 }, UE.rotArg({ Pitch = -20.3, Yaw = 0, Roll = 101 }))
+    Chan.pump()
+    check("a guest's move-tool click sends the packed box to the guests at once",
+          patched[1] == "MovingBox_C", table.concat(patched, ", "))
+    Rep3.patchActor, seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"] = patchWas, eventWas
+    seller["Object Hold"], seller["Current Tool in hand"], till["Player In Checkout Mode"] = wasHold, wasTool, wasMode
+end)()
+
 -- REPORTED (6 Dec 2026): a guest pulled to the register from elsewhere.
 -- Told till=1 while across the store, the guest's own game does not glide
 -- in: it tells the host no (action 7), which lets the register go.

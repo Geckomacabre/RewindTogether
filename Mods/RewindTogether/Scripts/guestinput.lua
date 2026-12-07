@@ -1522,6 +1522,20 @@ local function replay(pc, code, loc, rot)
         -- was looking at.
         pcall(function() pawn["Trace from Camera Stop looking At"](pawn, true, true) end)
     end)
+    -- What the click put in the guest's hands, sent now. The move tool packs
+    -- furniture into a MovingBox_C the game spawns without replication; left
+    -- to the sweep's round it reached the guest 17-28 s later (MEASURED
+    -- 6 Dec 2026, two copies): until then the guest had only the edit-mode
+    -- grain, empty hands and no placement preview (REPORTED: "the move mode
+    -- for guest doesnt work just makes his screen blurry").
+    if ok and (code == 1 or code == 2) then
+        local nowHeld = UE.TryGet(pawn, "Object Hold")
+        if UE.alive(nowHeld) and Replication.patchActor(nowHeld) then
+            stats.heldShared = (stats.heldShared or 0) + 1
+            Log.debug("guest actions: %s in %s's hands sent to the guests now",
+                      UE.ClassNameOf(nowHeld) or "thing", UE.PlayerNameOf(pc) or "a guest")
+        end
+    end
     if code == 1 or code == 2 then noteClick(code, skipped and ("screen " .. skipped) or lookedAt) end
     -- The flyers' tutorial popup comes after its Delays (Quest_AccessFlyers
     -- @1126), outside this window: tutorials.lua sends it to this guest.
