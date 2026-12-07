@@ -705,10 +705,11 @@ end
 GuestInput._tillDistance = tillDistance
 
 --- Guest: tell the host this game went on (28) or off (7) the register.
---- Not through onPress: its filters are for clicks. REPORTED (6 Dec 2026):
---- leaving the till with a customer's conversation up (TalkSync) dropped the
---- 7, the host kept the guest on its register, and its next till=1 pulled
---- the guest's camera back in.
+--- Not through onPress: its filters are for clicks. READ OFF THE CODE (6 Dec
+--- 2026, looking into the register report at guestAtTill), not seen: a 7
+--- sent while a customer's conversation was up (TalkSync) was dropped, the
+--- host kept the guest on its register, and its next till=1 would pull the
+--- guest's camera back in.
 local function sendTill(code)
     if cfg and cfg.ForwardGuestInteractions == false then return false end
     local pc = UE.GetPlayerController()
@@ -1024,13 +1025,13 @@ local function settleGlide(pc, machine, timeline, finished)
     asGuest(pc, function() machine[finished](machine) end)
 end
 
-local function enterTill(pc, machine)
+local function enterTill(pc, machine, why)
     asGuest(pc, function() machine["Toggle Checkout Mode"](machine, true) end)
     if UE.TryGet(machine, "Player In Checkout Mode") ~= true then return end
     tillUser = pc:GetFullName()
     settleGlide(pc, machine, "Timeline Move User to Membership",
                 "Timeline Move User to Membership__FinishedFunc")
-    Log.info("till: %s is ringing up customers", UE.PlayerNameOf(pc) or "a guest")
+    Log.info("till: %s is ringing up customers (%s)", UE.PlayerNameOf(pc) or "a guest", why or "?")
 end
 
 --- Who holds the till, when this Lua state never saw them take it (a hot
@@ -1085,7 +1086,7 @@ local function guestAtTill(pc, pawn)
                  UE.PlayerNameOf(pc) or "a guest", d and ("%.0f"):format(d) or "?")
         return
     end
-    enterTill(pc, machine)
+    enterTill(pc, machine, "their game went to it")
 end
 
 --- A guest who left the game while at the till: free it without anybody's
@@ -1553,7 +1554,7 @@ local function replay(pc, code, loc, rot)
                 tillUser = pc:GetFullName()
                 settleGlide(pc, machine, "Timeline Move User to Membership",
                             "Timeline Move User to Membership__FinishedFunc")
-                Log.info("till: %s is ringing up customers", UE.PlayerNameOf(pc) or "a guest")
+                Log.info("till: %s is ringing up customers (a click on the counter)", UE.PlayerNameOf(pc) or "a guest")
             end
         elseif machine and UE.TryGet(pawn, "Current Tool in hand") == 0
                and aimsAtTill(machine, loc, aim)
@@ -1564,7 +1565,7 @@ local function replay(pc, code, loc, rot)
                -- guestAtTill). A guest whose own game took the register says
                -- so anyway (action 28).
                and TILL_CLICKED[lookedAt or ""] then
-            enterTill(pc, machine)
+            enterTill(pc, machine, "a click on the register")
         end
     end
 

@@ -26,8 +26,10 @@ CHANGES IN 1.9.9  -  from a live session with a friend.
     followed. Now the register is the guest's only when they click the
     register itself or their own game goes to it, and a guest who is
     not by the register says no. (Checks only.)
-  * Leaving the register while a customer is talking now always
-    reaches the host, so the guest is not pulled back in. (Checks only.)
+  * Found while looking into that: a guest leaving the register while
+    a customer's conversation was up could go unheard by the host,
+    which would then pull the guest back in. Now it always reaches the
+    host. (Checks only.)
 
 
 CHANGES IN 1.9.8  -  from a player's report on Nexus, and the Nexus
