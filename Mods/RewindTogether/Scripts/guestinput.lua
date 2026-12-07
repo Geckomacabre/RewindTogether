@@ -127,6 +127,9 @@ local ACTIONS = {
     -- Not a key: a button of the end-of-day summary clicked on the guest's
     -- screen (dayend.lua: X which, Y the page it was on).
     [27] = { label = "a button of the end-of-day summary", special = "dayButton" },
+    -- Not a key: the guest's own game went into checkout mode at the
+    -- register (since 1.9.9; sent from tickGuest, as 7 is when it leaves).
+    [28] = { label = "at the till", special = "atTill" },
 }
 
 -- Machines whose clicks stay on the guest's screen although they are worked
@@ -688,6 +691,44 @@ end
 --- Is the till's burst on (main.lua: worth a fast pass even with nothing queued)?
 function GuestInput.tillBurst() return os.clock() < tillBurstUntil end
 
+local TILL_NEAR = 500.0     -- cm (XY) from the register a player at it can be
+
+--- XY distance from a pawn to the register, or nil.
+local function tillDistance(machine, pawn)
+    local a, p = nil, nil
+    pcall(function() a = UE.vec(machine:K2_GetActorLocation()) end)
+    pcall(function() p = UE.vec(pawn:K2_GetActorLocation()) end)
+    if not (a and p) then return nil end
+    local dx, dy = a.X - p.X, a.Y - p.Y
+    return math.sqrt(dx * dx + dy * dy)
+end
+GuestInput._tillDistance = tillDistance
+
+--- Guest: tell the host this game went on (28) or off (7) the register.
+--- Not through onPress: its filters are for clicks. REPORTED (6 Dec 2026):
+--- leaving the till with a customer's conversation up (TalkSync) dropped the
+--- 7, the host kept the guest on its register, and its next till=1 pulled
+--- the guest's camera back in.
+local function sendTill(code)
+    if cfg and cfg.ForwardGuestInteractions == false then return false end
+    local pc = UE.GetPlayerController()
+    if not UE.alive(pc) then return false end
+    local loc, rot = nil, nil
+    local cm = UE.TryGet(pc, "PlayerCameraManager")
+    if UE.valid(cm) then
+        pcall(function()
+            loc = UE.vec(cm:GetCameraLocation())
+            rot = UE.rot(cm:GetCameraRotation())
+        end)
+    end
+    lastLocalPress = os.clock()
+    return Chan.sendAction(code, loc or { X = 0, Y = 0, Z = 0 },
+                           rot or { Pitch = 0, Yaw = 0, Roll = 0 }) > 0
+end
+GuestInput._sendTill = sendTill
+
+local tillRefusedAt = -1e9
+
 --- Guest: the host says which tool this player's pawn holds there. Not in
 --- the second after a press of our own: that answer may predate it.
 local function onMe(fields)
@@ -710,7 +751,18 @@ local function onMe(fields)
     if (till == "1" or till == "0") and UE.alive(m)
        and UE.TryGet(m, "Player is currently moving") ~= true then
         local on = UE.TryGet(m, "Player In Checkout Mode") == true
-        if till == "1" and not on then
+        local d = (till == "1" and not on) and tillDistance(m, pawn) or nil
+        if till == "1" and not on and (GuestInput.inMachine() or not d or d > TILL_NEAR) then
+            -- Never pulled to the register from somewhere else (REPORTED 6
+            -- Dec 2026, see guestAtTill): the host is told this player is
+            -- not at it, and lets it go.
+            if os.clock() - tillRefusedAt >= 2.0 then
+                tillRefusedAt = os.clock()
+                Log.info("till: the host had this player at the register, %s away - told it no",
+                         d and ("%.0f cm"):format(d) or (GuestInput.inMachine() and "at a machine" or "?"))
+                sendTill(7)
+            end
+        elseif till == "1" and not on then
             UE.TryCall(m, "Toggle Checkout Mode", true)
         elseif till == "0" and on then
             UE.TryCall(m, "Toggle Checkout Mode", false)
@@ -1004,6 +1056,36 @@ local function leaveTill(pc)
     clearHostHints()
     hintsClearAt = os.clock() + 1.0
     Log.info("till: %s left the register", UE.PlayerNameOf(pc) or "a guest")
+end
+
+--[[
+    REPORTED (6 Dec 2026, a host and a friend over the internet): "the guest
+    keeps getting teleported to the register". The host's log: the guest sat
+    down at the return desk and, two seconds later, "is ringing up
+    customers", over and over. The host used to put a guest on the register
+    for ANY click from within TILL_REACH that faced it - the return desk
+    beside it, a tape on the counter - and then told the guest's own game to
+    follow (sendTool, onMe): its camera glided into the register. Now the
+    host goes by what the guest's own game did (action 28, below), and a
+    replayed click counts only when it lands on the register itself.
+]]
+local TILL_CLICKED = { [TILL] = true }
+
+--- Host: the guest's own game went into checkout mode (action 28). Taken
+--- when the register is free on the host and the guest is at it; when the
+--- host is on it, sendTool goes on saying till=0 and the guest's own game
+--- gets off again (onMe).
+local function guestAtTill(pc, pawn)
+    local machine = tillMachine()
+    if not machine or tillUser ~= nil then return end
+    if UE.TryGet(machine, "Player In Checkout Mode") == true then return end
+    local d = tillDistance(machine, pawn)
+    if not d or d > TILL_NEAR then
+        Log.info("till: %s's game went to the register from %s cm away - not taken",
+                 UE.PlayerNameOf(pc) or "a guest", d and ("%.0f"):format(d) or "?")
+        return
+    end
+    enterTill(pc, machine)
 end
 
 --- A guest who left the game while at the till: free it without anybody's
@@ -1350,6 +1432,7 @@ local function replay(pc, code, loc, rot)
     end
 
     if action.special == "leaveTill" then return leaveTill(pc) end
+    if action.special == "atTill" then return guestAtTill(pc, pawn) end
     if action.special == "closeDrawer" then
         local co = UE.findFirst("CheckOut_C")
         adoptTill(pc, tillMachine())
@@ -1474,11 +1557,13 @@ local function replay(pc, code, loc, rot)
             end
         elseif machine and UE.TryGet(pawn, "Current Tool in hand") == 0
                and aimsAtTill(machine, loc, aim)
-               -- Not a click on somebody standing there, or on what they
-               -- asked for. MEASURED (17 Nov 2026): a guest's click on a
-               -- customer at the counter began the talk AND put the guest on
-               -- the register, which its own game was not on.
-               and not (lookedAt and (lookedAt:find("^AI_") or lookedAt:find("^Request%-QuestZone"))) then
+               -- On the register itself. Not a customer standing there or
+               -- what they asked for (MEASURED 17 Nov 2026: the talk began
+               -- AND the guest was put on the register), not the return desk
+               -- beside it or a tape on the counter (REPORTED 6 Dec 2026, see
+               -- guestAtTill). A guest whose own game took the register says
+               -- so anyway (action 28).
+               and TILL_CLICKED[lookedAt or ""] then
             enterTill(pc, machine)
         end
     end
@@ -2452,10 +2537,14 @@ function GuestInput.tickGuest()
     if tillWasOn and not on then
         -- Off the till however it happened: its profile screen is shut too.
         if m and UE.TryGet(m, "Player is in UI mode") == true then UE.TrySet(m, "Player is in UI mode", false) end
-        onPress(7)
+        sendTill(7)
         local spot = nil
         pcall(function() spot = UE.vec(UE.TryGet(m, "PlayerLocation"):K2_GetComponentLocation()) end)
         if spot then exitFix = { X = spot.X, Y = spot.Y, Z = spot.Z, untilT = os.clock() + 5 } end
+    elseif on and not tillWasOn then
+        -- On the register by this game's own doing (or the host's word):
+        -- the host takes it from this, not from guessing at clicks.
+        sendTill(28)
     end
     tillWasOn = on
     if m then fixTillExit(m) end

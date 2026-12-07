@@ -1,6 +1,6 @@
 Rewind Together
-Version: 1.9.8
-Built:   2026-12-04
+Version: 1.9.9
+Built:   2026-12-06
 Game:    Retro Rewind (Steam AppID 3552140), tested on Steam build
          26584658 (the Video Game Rental update and its 11 Nov patch)
 Engine:  Unreal Engine 5.4
@@ -16,6 +16,18 @@ type it, press Enter), or the launcher's Play tab.
 
 You need your own copy of Retro Rewind on Steam. Nothing from the
 game is included here: this is only the mod.
+
+
+CHANGES IN 1.9.9  -  from a live session with a friend.
+------------------------------------------------------
+  * A guest is no longer pulled to the register. A click near it - at
+    the return desk beside it, on a tape on the counter - used to put
+    the guest on the register on the host, and then their own game
+    followed. Now the register is the guest's only when they click the
+    register itself or their own game goes to it, and a guest who is
+    not by the register says no. (Checks only.)
+  * Leaving the register while a customer is talking now always
+    reaches the host, so the guest is not pulled back in. (Checks only.)
 
 
 CHANGES IN 1.9.8  -  from a player's report on Nexus, and the Nexus

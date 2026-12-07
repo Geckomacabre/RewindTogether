@@ -3203,13 +3203,32 @@ seller["InpActEvt_Input_Main-Trigger_K2Node_EnhancedInputActionEvent_20"] = func
         check("a guest's click on " .. cls .. " standing at the till does not put that guest on the register",
               till["Player In Checkout Mode"] == false and #tillCalls == 0, table.concat(tillCalls, ", "))
     end
+    -- REPORTED (6 Dec 2026): the guest at the return desk beside the
+    -- register kept being put on it. The same aim, a click on the desk or on
+    -- nothing the host could see: no till.
+    for i, cls in ipairs({ "Return_C", false }) do
+        local what = cls and H.obj(cls, { K2_GetActorLocation = function() return { X = 1610, Y = -1580, Z = 95 } end }) or nil
+        seller["Look At Test"] = function(self) self["ref Object Look At"] = what end
+        UE.beginFrame()
+        later()
+        upHook(rpcGuestPC, { X = 1470, Y = -1660, Z = 152 }, UE.rotArg({ Pitch = -12.5 - i * 0.1, Yaw = 31, Roll = 101 }))
+        Chan.pump()
+        check("a guest's click on " .. (cls or "nothing") .. " beside the till does not put that guest on the register",
+              till["Player In Checkout Mode"] == false and #tillCalls == 0, table.concat(tillCalls, ", "))
+    end
     seller["Look At Test"] = savedTest
     seller["ref Object Look At"] = nil
 end)()
-UE.beginFrame()
-later()
-upHook(rpcGuestPC, { X = 1470, Y = -1660, Z = 152 }, UE.rotArg({ Pitch = -12, Yaw = 31, Roll = 101 }))
-Chan.pump()
+;(function()
+    local savedTest = seller["Look At Test"]
+    seller["Look At Test"] = function(self) self["ref Object Look At"] = till end
+    UE.beginFrame()
+    later()
+    upHook(rpcGuestPC, { X = 1470, Y = -1660, Z = 152 }, UE.rotArg({ Pitch = -12, Yaw = 31, Roll = 101 }))
+    Chan.pump()
+    seller["Look At Test"] = savedTest
+    seller["ref Object Look At"] = nil
+end)()
 check("a guest's click on the register puts that guest at the till", till["Player In Checkout Mode"] == true
       and tillCalls[1] == "toggle true", table.concat(tillCalls, ", "))
 check("the glide that would drag the host is stopped, and finished as the guest",
@@ -3220,6 +3239,34 @@ GuestInput2.tickHost()
 local told = nil
 for i = sentBefore + 1, #sentStrings do if sentStrings[i]:find("RT1|me", 1, true) then told = sentStrings[i] end end
 check("and the guest's own game is told to follow", told ~= nil and told:find("till=1", 1, true) ~= nil, tostring(told))
+
+-- REPORTED (6 Dec 2026): a guest pulled to the register from elsewhere.
+-- Told till=1 while across the store, the guest's own game does not glide
+-- in: it tells the host no (action 7), which lets the register go.
+do
+    local wasOn, savedToggle = till["Player In Checkout Mode"], till["Toggle Checkout Mode"]
+    till["Player In Checkout Mode"] = false
+    local toggles = 0
+    till["Toggle Checkout Mode"] = function() toggles = toggles + 1 end
+    local far = H.obj("Player_Character_C", { ["Current Tool in hand"] = 0,
+        K2_GetActorLocation = function() return { X = 4700, Y = -1557, Z = 90 } end })
+    local pawnWas, pcWas, sendWas = hostPC.Pawn, UE.GetPlayerController, Chan.sendAction
+    local codes = {}
+    Chan.sendAction = function(code) codes[#codes + 1] = code return 1 end
+    hostPC.Pawn = far
+    UE.GetPlayerController = function() return hostPC end
+    H.theWorld.NetDriver.ServerConnection = H.obj("NetConnection", { __isActor = false })
+    later(); later()
+    UE.beginFrame()
+    H.hooks["/Script/Engine.PlayerController:ClientMessage"](rpcGuestPC, told)
+    Chan.pump()
+    check("a guest told it is on the register while 30 m from it does not glide in, and says no (7)",
+          toggles == 0 and codes[1] == 7, ("%d toggle(s), sent %s"):format(toggles, table.concat(codes, ",")))
+    H.theWorld.NetDriver.ServerConnection = nil
+    Chan.sendAction, UE.GetPlayerController, hostPC.Pawn = sendWas, pcWas, pawnWas
+    till["Player In Checkout Mode"], till["Toggle Checkout Mode"] = wasOn, savedToggle
+    UE.beginFrame()
+end
 
 -- The till's customer button (game build 26584658). From checkout mode its
 -- click runs "Animation of Moving player to the Membership UI Screen", whose
@@ -3544,6 +3591,36 @@ Chan.pump()
 check("leaving the till on the guest leaves it on the host, the same way",
       till["Player In Checkout Mode"] == false and tillCalls[1] == "toggle false"
       and tillCalls[2] == "stop out" and tillCalls[3] == "finish out", table.concat(tillCalls, ", "))
+
+-- Action 28 (since 1.9.9): the guest's own game went onto the register. The
+-- host takes that, not a guess from clicks - when the guest is beside it.
+do
+    local locWas = seller.K2_GetActorLocation
+    seller.K2_GetActorLocation = function() return { X = 4700, Y = -1557, Z = 90 } end
+    tillCalls = {}
+    UE.beginFrame()
+    later()
+    upHook(rpcGuestPC, { X = 4700, Y = -1557, Z = 150 }, UE.rotArg({ Pitch = 1, Yaw = 180, Roll = 128 }))
+    Chan.pump()
+    check("a guest's game on the register 30 m from the host's is not put on it (action 28)",
+          till["Player In Checkout Mode"] == false and #tillCalls == 0, table.concat(tillCalls, ", "))
+    seller.K2_GetActorLocation = function() return { X = 1700, Y = -1500, Z = 90 } end
+    UE.beginFrame()
+    later()
+    upHook(rpcGuestPC, { X = 1700, Y = -1500, Z = 150 }, UE.rotArg({ Pitch = 2, Yaw = 180, Roll = 128 }))
+    Chan.pump()
+    check("one beside it is: the host puts that guest at the till, its glide stopped",
+          till["Player In Checkout Mode"] == true and tillCalls[1] == "toggle true" and tillCalls[2] == "stop in",
+          table.concat(tillCalls, ", "))
+    tillCalls = {}
+    UE.beginFrame()
+    later()
+    upHook(rpcGuestPC, { X = 1700, Y = -1500, Z = 150 }, UE.rotArg({ Pitch = 3, Yaw = 180, Roll = 107 }))
+    Chan.pump()
+    check("and its 7 lets the register go again", till["Player In Checkout Mode"] == false
+          and tillCalls[1] == "toggle false", table.concat(tillCalls, ", "))
+    seller.K2_GetActorLocation = locWas
+end
 
 -- What the guest picked in the skin picker (action 8: place, tool, choice).
 local chosen = {}
